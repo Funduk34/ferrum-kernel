@@ -41,6 +41,9 @@ pub extern "C" fn _start() -> ! {
         let _ = writeln!(serial, "limine base revision: {rev}");
     }
 
+    arch::init();
+    let _ = writeln!(serial, "gdt/tss/idt initialized");
+
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()
     {

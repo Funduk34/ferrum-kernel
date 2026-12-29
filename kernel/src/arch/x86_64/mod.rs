@@ -1,6 +1,14 @@
+pub mod gdt;
+pub mod idt;
+pub mod interrupts;
 pub mod port;
 
 use core::arch::asm;
+
+pub fn init() {
+    gdt::init();
+    idt::init();
+}
 
 pub fn halt_loop() -> ! {
     loop {
@@ -9,4 +17,3 @@ pub fn halt_loop() -> ! {
         }
     }
 }
-
