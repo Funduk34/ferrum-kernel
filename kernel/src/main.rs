@@ -17,7 +17,8 @@ use crate::arch::halt_loop;
 use crate::drivers::SerialDevice;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 use crate::memory::pmm::BitmapFrameAllocator;
-use crate::memory::{FrameAllocator, PAGE_SIZE, PhysFrame};
+use crate::memory::vmm::OffsetPageTable;
+use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, PhysFrame, VirtAddr};
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -77,6 +78,11 @@ pub extern "C" fn _start() -> ! {
         pmm.bitmap_phys().as_u64(),
     );
     pmm_self_test(&mut pmm, &mut serial);
+
+    let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
+    let _ = writeln!(serial, "vmm: pml4 @ {:#x}", vmm.pml4_address().as_u64());
+    vmm_self_test(&mut vmm, &mut pmm, &mut serial);
+
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()
     {
@@ -113,6 +119,48 @@ fn pmm_self_test(pmm: &mut BitmapFrameAllocator, serial: &mut Uart16550) {
         a.start_address().as_u64(),
         b.start_address().as_u64(),
         c.start_address().as_u64(),
+    );
+}
+
+fn vmm_self_test(
+    vmm: &mut OffsetPageTable,
+    pmm: &mut BitmapFrameAllocator,
+    serial: &mut Uart16550,
+) {
+    let kernel_virt = VirtAddr::new(0xffff_ffff_8000_0000);
+    let kernel_phys = vmm
+        .translate(kernel_virt)
+        .expect("kernel base translation failed");
+
+    let test_virt = VirtAddr::new(0xffff_9000_0000_0000);
+    assert_eq!(vmm.translate(test_virt), None);
+
+    let frame = pmm.alloc_frame().expect("alloc frame for vmm failed");
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    vmm.map_page(test_virt, frame, flags, pmm)
+        .expect("map_page failed");
+    assert_eq!(vmm.translate(test_virt), Some(frame.start_address()));
+
+    let magic: u64 = 0xCAFE_BABE_1234_5678;
+    let ptr = test_virt.as_u64() as *mut u64;
+    let read_back = unsafe {
+        ptr.write_volatile(magic);
+        ptr.read_volatile()
+    };
+    assert_eq!(read_back, magic);
+
+    let unmapped = vmm.unmap_page(test_virt).expect("unmap_page failed");
+    assert_eq!(unmapped, frame);
+    assert_eq!(vmm.translate(test_virt), None);
+    pmm.dealloc_frame(frame);
+
+    let _ = writeln!(
+        serial,
+        "vmm self-test ok (kernel={:#x}, mapped={:#x}->{:#x}, value={:#x})",
+        kernel_phys.as_u64(),
+        test_virt.as_u64(),
+        frame.start_address().as_u64(),
+        read_back,
     );
 }
 
