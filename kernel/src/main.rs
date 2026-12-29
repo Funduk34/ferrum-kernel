@@ -21,7 +21,7 @@ use limine::request::{
 };
 
 use crate::arch::halt_loop;
-use crate::arch::x86_64::{halt_once, pic, pit, syscall};
+use crate::arch::x86_64::{cpu, halt_once, pic, pit, syscall};
 use crate::drivers::framebuffer::FramebufferConsole;
 use crate::drivers::keyboard::Ps2Keyboard;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
@@ -66,7 +66,13 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(serial, "limine base revision: {base_rev}");
 
     arch::init();
+    let cpu_sec = cpu::init_protections();
     let _ = writeln!(serial, "gdt/tss/idt initialized");
+    let _ = writeln!(
+        serial,
+        "cpu protect: wp={} smep={} smap={}",
+        cpu_sec.wp, cpu_sec.smep, cpu_sec.smap
+    );
 
     let hhdm_offset = HHDM_REQUEST.get_response().expect("missing hhdm").offset();
     let mmap = MEMORY_MAP_REQUEST
@@ -116,16 +122,25 @@ pub extern "C" fn _start() -> ! {
     pit::sleep_ticks(10);
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
-    scheduler_self_test(&mut serial);
+    scheduler_self_test(&mut vmm, &mut pmm, hhdm_offset, &mut serial);
 
     syscall::init(hhdm_offset);
-    let ring3_exit = user::run_ring3_self_test(&mut vmm, &mut pmm, hhdm_offset);
+    let frames_before_user = pmm.free_frames();
+    let (ring3_exit, user_pml4_a) = user::run_ring3_self_test(&vmm, &mut pmm, hhdm_offset);
     assert_eq!(ring3_exit, 42);
-    let _ = writeln!(serial, "ring3 self-test ok (exit_code={ring3_exit})");
+    assert_ne!(user_pml4_a, vmm.pml4_address().as_u64());
+    let _ = writeln!(
+        serial,
+        "ring3 self-test ok (exit_code={ring3_exit}, pml4={user_pml4_a:#x})"
+    );
 
-    let fault_exit = user::run_ring3_fault_test(&mut vmm, &mut pmm, hhdm_offset);
+    let (fault_exit, user_pml4_b) = user::run_ring3_fault_test(&vmm, &mut pmm, hhdm_offset);
     assert_eq!(fault_exit, 142);
-    let _ = writeln!(serial, "ring3 fault containment ok (exit_code={fault_exit})");
+    assert_eq!(pmm.free_frames(), frames_before_user);
+    let _ = writeln!(
+        serial,
+        "ring3 fault containment ok (exit_code={fault_exit}, pml4={user_pml4_b:#x}, leaked_frames=0)"
+    );
 
     let mut console = FRAMEBUFFER_REQUEST
         .get_response()
@@ -154,6 +169,11 @@ pub extern "C" fn _start() -> ! {
         let _ = writeln!(con, "sched:  round-robin ready (task {})", scheduler::current_task().0);
         let _ = writeln!(con, "user:   ring3 syscall ok (exit={ring3_exit})");
         let _ = writeln!(con, "sec:    irq-lock, uptr-check, fault-iso ({fault_exit})");
+        let _ = writeln!(
+            con,
+            "cpu:    wp={} smep={} smap={}",
+            cpu_sec.wp, cpu_sec.smep, cpu_sec.smap
+        );
         let _ = writeln!(con);
         con.set_fg(0xc8, 0x4b, 0x24);
         let _ = write!(con, "> ");
@@ -321,11 +341,24 @@ fn task_b() {
     }
 }
 
-fn scheduler_self_test(serial: &mut Uart16550) {
+fn scheduler_self_test(
+    vmm: &mut OffsetPageTable,
+    pmm: &mut BitmapFrameAllocator,
+    hhdm_offset: u64,
+    serial: &mut Uart16550,
+) {
     scheduler::init();
-    let id_a = scheduler::spawn(task_a);
-    let id_b = scheduler::spawn(task_b);
-    let _ = writeln!(serial, "scheduler spawned tasks {} and {}", id_a.0, id_b.0);
+    let (id_a, guard_a) = scheduler::spawn(task_a, vmm, pmm, hhdm_offset);
+    let (id_b, guard_b) = scheduler::spawn(task_b, vmm, pmm, hhdm_offset);
+    assert_eq!(vmm.translate(VirtAddr::new(guard_a)), None);
+    assert_eq!(vmm.translate(VirtAddr::new(guard_b)), None);
+    assert!(vmm.translate(VirtAddr::new(guard_a + PAGE_SIZE)).is_some());
+    assert!(vmm.translate(VirtAddr::new(guard_b + PAGE_SIZE)).is_some());
+    let _ = writeln!(
+        serial,
+        "scheduler spawned tasks {} and {} (guards={:#x}, {:#x})",
+        id_a.0, id_b.0, guard_a, guard_b
+    );
     while scheduler::has_ready_tasks() {
         scheduler::yield_now();
     }
@@ -338,6 +371,7 @@ fn scheduler_self_test(serial: &mut Uart16550) {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    arch::disable_interrupts();
     let mut serial = Uart16550::new(COM1_PORT);
     let _ = writeln!(serial, "panic: {info}");
     halt_loop();

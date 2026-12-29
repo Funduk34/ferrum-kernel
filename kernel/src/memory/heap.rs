@@ -18,6 +18,8 @@ unsafe impl Send for FreeListAllocator {}
 
 pub struct FreeListAllocator {
     head: *mut ListNode,
+    heap_start: usize,
+    heap_end: usize,
     total_bytes: usize,
     used_bytes: usize,
 }
@@ -34,6 +36,8 @@ impl FreeListAllocator {
     pub const fn new() -> Self {
         Self {
             head: ptr::null_mut(),
+            heap_start: 0,
+            heap_end: 0,
             total_bytes: 0,
             used_bytes: 0,
         }
@@ -41,6 +45,8 @@ impl FreeListAllocator {
 
     unsafe fn init(&mut self, heap_start: usize, heap_size: usize) {
         self.head = ptr::null_mut();
+        self.heap_start = heap_start;
+        self.heap_end = heap_start.checked_add(heap_size).expect("heap overflow");
         self.total_bytes = heap_size;
         self.used_bytes = 0;
         unsafe {
@@ -48,16 +54,19 @@ impl FreeListAllocator {
         }
     }
 
-    fn size_align(layout: Layout) -> (usize, usize) {
+    fn size_align(layout: Layout) -> Option<(usize, usize)> {
         let min_align = align_of::<ListNode>();
         let min_size = size_of::<ListNode>();
-        let aligned = layout.align_to(min_align).expect("invalid layout");
+        let aligned = layout.align_to(min_align).ok()?;
         let padded = aligned.pad_to_align();
-        let size = align_up(padded.size().max(min_size), min_size);
-        (size, padded.align())
+        let size = align_up(padded.size().max(min_size), min_size)?;
+        Some((size, padded.align()))
     }
 
     unsafe fn add_free_region(&mut self, addr: usize, size: usize) {
+        let end = addr.checked_add(size).expect("heap free overflow");
+        assert!(addr >= self.heap_start && end <= self.heap_end, "heap free out of bounds");
+
         let node_ptr = addr as *mut ListNode;
         let mut prev: *mut ListNode = ptr::null_mut();
         let mut curr = self.head;
@@ -65,6 +74,14 @@ impl FreeListAllocator {
         while !curr.is_null() && (curr as usize) < addr {
             prev = curr;
             curr = unsafe { (*curr).next };
+        }
+
+        if !prev.is_null() {
+            let prev_end = (prev as usize) + unsafe { (*prev).size };
+            assert!(prev_end <= addr, "heap double free or overlap");
+        }
+        if !curr.is_null() {
+            assert!(end <= curr as usize, "heap double free or overlap");
         }
 
         unsafe {
@@ -102,10 +119,22 @@ impl FreeListAllocator {
             let region_end = region_start + region_size;
             let region_next = unsafe { (*curr).next };
 
-            let mut alloc_start = align_up(region_start, align);
+            let Some(mut alloc_start) = align_up(region_start, align) else {
+                prev = curr;
+                curr = region_next;
+                continue;
+            };
             let mut front_size = alloc_start - region_start;
             if front_size != 0 && front_size < min_size {
-                alloc_start = align_up(region_start + min_size, align);
+                let Some(shifted) = region_start
+                    .checked_add(min_size)
+                    .and_then(|start| align_up(start, align))
+                else {
+                    prev = curr;
+                    curr = region_next;
+                    continue;
+                };
+                alloc_start = shifted;
                 front_size = alloc_start - region_start;
             }
 
@@ -178,7 +207,9 @@ impl LockedHeap {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let (size, align) = FreeListAllocator::size_align(layout);
+        let Some((size, align)) = FreeListAllocator::size_align(layout) else {
+            return ptr::null_mut();
+        };
         match self.0.lock().find_region(size, align) {
             Some(addr) => addr as *mut u8,
             None => ptr::null_mut(),
@@ -189,7 +220,9 @@ unsafe impl GlobalAlloc for LockedHeap {
         if NonNull::new(ptr).is_none() {
             return;
         }
-        let (size, _align) = FreeListAllocator::size_align(layout);
+        let Some((size, _align)) = FreeListAllocator::size_align(layout) else {
+            return;
+        };
         let mut allocator = self.0.lock();
         unsafe {
             allocator.add_free_region(ptr as usize, size);
@@ -221,7 +254,7 @@ pub fn stats() -> HeapStats {
     ALLOCATOR.0.lock().stats()
 }
 
-const fn align_up(addr: usize, align: usize) -> usize {
-    (addr + align - 1) & !(align - 1)
+fn align_up(addr: usize, align: usize) -> Option<usize> {
+    addr.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 

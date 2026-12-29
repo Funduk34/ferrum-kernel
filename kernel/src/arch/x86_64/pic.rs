@@ -47,6 +47,9 @@ pub fn remap() {
 }
 
 pub fn unmask(irq: u8) {
+    if irq >= 16 {
+        return;
+    }
     unsafe {
         if irq < 8 {
             let mask = inb(PIC1_DATA) & !(1 << irq);
@@ -61,6 +64,9 @@ pub fn unmask(irq: u8) {
 }
 
 pub fn send_eoi(irq: u8) {
+    if irq >= 16 {
+        return;
+    }
     unsafe {
         if irq >= 8 {
             outb(PIC2_CMD, EOI);

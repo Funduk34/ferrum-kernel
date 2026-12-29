@@ -1,14 +1,14 @@
 use core::arch::global_asm;
-use core::fmt::Write;
-use core::slice;
-use core::str;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch;
+use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::gdt::{self, KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::arch::x86_64::msr::{
-    EFER_SCE, FMASK_IF, IA32_EFER, IA32_LSTAR, IA32_SFMASK, IA32_STAR, rdmsr, wrmsr,
+    EFER_SCE, FMASK_AC, FMASK_DF, FMASK_IF, FMASK_NT, FMASK_TF, IA32_EFER, IA32_LSTAR, IA32_SFMASK,
+    IA32_STAR, rdmsr, wrmsr,
 };
+use crate::drivers::SerialDevice;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 use crate::memory::vmm::OffsetPageTable;
 
@@ -18,6 +18,7 @@ pub const SYS_EXIT: u64 = 60;
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 const MAX_WRITE_LEN: usize = 4096;
 const SYSRET_BASE_SELECTOR: u64 = 0x10;
+const USER_RFLAGS_MASK: u64 = 0x0020_0AD7;
 
 static ACTIVE_HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
@@ -48,7 +49,10 @@ pub fn init(hhdm_offset: u64) {
         wrmsr(IA32_STAR, star);
 
         wrmsr(IA32_LSTAR, ferrum_syscall_entry as *const () as u64);
-        wrmsr(IA32_SFMASK, FMASK_IF);
+        wrmsr(
+            IA32_SFMASK,
+            FMASK_TF | FMASK_IF | FMASK_DF | FMASK_NT | FMASK_AC,
+        );
     }
 }
 
@@ -92,13 +96,25 @@ fn sys_write(ptr: u64, len: u64) -> u64 {
         return u64::MAX;
     }
 
-    let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len) };
-    let Ok(text) = str::from_utf8(bytes) else {
-        return u64::MAX;
-    };
-
     let mut serial = Uart16550::new(COM1_PORT);
-    let _ = write!(serial, "{text}");
+    let mut chunk = [0u8; 128];
+    let mut offset = 0usize;
+    while offset < len {
+        let count = (len - offset).min(chunk.len());
+        unsafe {
+            cpu::copy_from_user_unchecked(
+                chunk.as_mut_ptr(),
+                (ptr + offset as u64) as *const u8,
+                count,
+            );
+        }
+        for &byte in &chunk[..count] {
+            if matches!(byte, 0x20..=0x7E | b'\n' | b'\r' | b'\t') {
+                serial.write_byte(byte);
+            }
+        }
+        offset += count;
+    }
     len as u64
 }
 
@@ -117,6 +133,24 @@ global_asm!(
     "    push 0x202",
     "    push {user_cs}",
     "    push rdi",
+    "    mov ax, {user_ds}",
+    "    mov ds, ax",
+    "    mov es, ax",
+    "    xor rax, rax",
+    "    xor rbx, rbx",
+    "    xor rcx, rcx",
+    "    xor rdx, rdx",
+    "    xor rbp, rbp",
+    "    xor rsi, rsi",
+    "    xor rdi, rdi",
+    "    xor r8, r8",
+    "    xor r9, r9",
+    "    xor r10, r10",
+    "    xor r11, r11",
+    "    xor r12, r12",
+    "    xor r13, r13",
+    "    xor r14, r14",
+    "    xor r15, r15",
     "    iretq",
     ".global ferrum_exit_to_kernel",
     "ferrum_exit_to_kernel:",
@@ -157,9 +191,24 @@ global_asm!(
     "    pop rbp",
     "    pop rcx",
     "    pop r11",
+    "    mov r10, 0x00007fffffffffff",
+    "    cmp rcx, r10",
+    "    ja 2f",
+    "    and r11, {rflags_mask}",
+    "    or r11, 0x202",
+    "    xor rdi, rdi",
+    "    xor rsi, rsi",
+    "    xor rdx, rdx",
+    "    xor r8, r8",
+    "    xor r9, r9",
+    "    xor r10, r10",
     "    pop rsp",
     "    sysretq",
+    "2:",
+    "    mov rdi, 141",
+    "    call ferrum_exit_to_kernel",
     user_ds = const USER_DATA_SELECTOR as u64,
     user_cs = const USER_CODE_SELECTOR as u64,
+    rflags_mask = const USER_RFLAGS_MASK,
     dispatch = sym syscall_dispatch,
 );

@@ -1,4 +1,4 @@
-use crate::arch::x86_64::paging::{invlpg, read_cr3};
+use crate::arch::x86_64::paging::{invlpg, read_cr3, write_cr3};
 use crate::memory::{
     FrameAllocator, MapError, PAGE_SIZE, PageFlags, PageMapper, PhysAddr, PhysFrame, VirtAddr,
 };
@@ -10,15 +10,6 @@ const PAGE_1G_MASK: u64 = 0x000F_FFFF_C000_0000;
 const PAGE_1G_OFFSET_MASK: u64 = 0x3FFF_FFFF;
 const PAGE_2M_MASK: u64 = 0x000F_FFFF_FFE0_0000;
 const PAGE_2M_OFFSET_MASK: u64 = 0x1F_FFFF;
-
-#[repr(C, align(4096))]
-struct PageTable([u64; ENTRY_COUNT]);
-
-impl PageTable {
-    fn zero(&mut self) {
-        self.0.fill(0);
-    }
-}
 
 pub struct OffsetPageTable {
     pml4_phys: PhysAddr,
@@ -36,6 +27,95 @@ impl OffsetPageTable {
 
     pub fn pml4_address(&self) -> PhysAddr {
         self.pml4_phys
+    }
+
+    fn table_ptr(&self, phys: PhysAddr) -> *mut u64 {
+        (phys.as_u64() + self.hhdm_offset) as *mut u64
+    }
+
+    fn read_entry(&self, table: PhysAddr, index: usize) -> u64 {
+        unsafe { self.table_ptr(table).add(index).read() }
+    }
+
+    fn write_entry(&self, table: PhysAddr, index: usize, value: u64) {
+        unsafe {
+            self.table_ptr(table).add(index).write(value);
+        }
+    }
+
+    fn zero_table(&self, table: PhysAddr) {
+        unsafe {
+            core::ptr::write_bytes(self.table_ptr(table), 0, ENTRY_COUNT);
+        }
+    }
+
+    pub fn create_user_address_space(
+        &self,
+        allocator: &mut impl FrameAllocator,
+    ) -> Result<Self, MapError> {
+        let new_frame = allocator
+            .alloc_frame()
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let new_phys = new_frame.start_address();
+        self.zero_table(new_phys);
+
+        let src = self.table_ptr(self.pml4_phys);
+        let dst = self.table_ptr(new_phys);
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(256), dst.add(256), ENTRY_COUNT - 256);
+        }
+
+        Ok(Self {
+            pml4_phys: new_phys,
+            hhdm_offset: self.hhdm_offset,
+        })
+    }
+
+    pub unsafe fn switch_to(&self) {
+        unsafe {
+            write_cr3(self.pml4_phys.as_u64());
+        }
+    }
+
+    pub unsafe fn destroy_user_address_space(self, allocator: &mut impl FrameAllocator) {
+        assert_ne!(
+            self.pml4_phys.as_u64(),
+            read_cr3() & ADDR_MASK,
+            "cannot destroy active page table"
+        );
+        for i in 0..256 {
+            let p4e = self.read_entry(self.pml4_phys, i);
+            if (p4e & PageFlags::PRESENT.bits()) == 0 {
+                continue;
+            }
+            let p3_phys = PhysAddr::new(p4e & ADDR_MASK);
+            for j in 0..ENTRY_COUNT {
+                let p3e = self.read_entry(p3_phys, j);
+                if (p3e & PageFlags::PRESENT.bits()) == 0 || (p3e & HUGE_PAGE_BIT) != 0 {
+                    continue;
+                }
+                let p2_phys = PhysAddr::new(p3e & ADDR_MASK);
+                for k in 0..ENTRY_COUNT {
+                    let p2e = self.read_entry(p2_phys, k);
+                    if (p2e & PageFlags::PRESENT.bits()) == 0 || (p2e & HUGE_PAGE_BIT) != 0 {
+                        continue;
+                    }
+                    let p1_phys = PhysAddr::new(p2e & ADDR_MASK);
+                    if let Some(frame) = PhysFrame::from_start_address(p1_phys) {
+                        allocator.dealloc_frame(frame);
+                    }
+                }
+                if let Some(frame) = PhysFrame::from_start_address(p2_phys) {
+                    allocator.dealloc_frame(frame);
+                }
+            }
+            if let Some(frame) = PhysFrame::from_start_address(p3_phys) {
+                allocator.dealloc_frame(frame);
+            }
+        }
+        if let Some(frame) = PhysFrame::from_start_address(self.pml4_phys) {
+            allocator.dealloc_frame(frame);
+        }
     }
 
     pub fn is_user_range_readable(&self, start: u64, len: usize) -> bool {
@@ -69,14 +149,13 @@ impl OffsetPageTable {
     fn is_user_page_present(&self, virt: VirtAddr) -> bool {
         let required = PageFlags::PRESENT.bits() | PageFlags::USER.bits();
 
-        let p4 = self.table_ref(self.pml4_phys);
-        let p4e = p4.0[virt.p4_index()];
+        let p4e = self.read_entry(self.pml4_phys, virt.p4_index());
         if (p4e & required) != required {
             return false;
         }
 
-        let p3 = self.table_ref(PhysAddr::new(p4e & ADDR_MASK));
-        let p3e = p3.0[virt.p3_index()];
+        let p3_phys = PhysAddr::new(p4e & ADDR_MASK);
+        let p3e = self.read_entry(p3_phys, virt.p3_index());
         if (p3e & required) != required {
             return false;
         }
@@ -84,8 +163,8 @@ impl OffsetPageTable {
             return true;
         }
 
-        let p2 = self.table_ref(PhysAddr::new(p3e & ADDR_MASK));
-        let p2e = p2.0[virt.p2_index()];
+        let p2_phys = PhysAddr::new(p3e & ADDR_MASK);
+        let p2e = self.read_entry(p2_phys, virt.p2_index());
         if (p2e & required) != required {
             return false;
         }
@@ -93,49 +172,47 @@ impl OffsetPageTable {
             return true;
         }
 
-        let p1 = self.table_ref(PhysAddr::new(p2e & ADDR_MASK));
-        let p1e = p1.0[virt.p1_index()];
+        let p1_phys = PhysAddr::new(p2e & ADDR_MASK);
+        let p1e = self.read_entry(p1_phys, virt.p1_index());
         (p1e & required) == required
-    }
-
-    fn table_ref(&self, phys: PhysAddr) -> &PageTable {
-        unsafe { &*((phys.as_u64() + self.hhdm_offset) as *const PageTable) }
-    }
-
-    fn table_mut(&self, phys: PhysAddr) -> &mut PageTable {
-        unsafe { &mut *((phys.as_u64() + self.hhdm_offset) as *mut PageTable) }
     }
 
     fn ensure_next_table(
         &self,
-        entry: &mut u64,
+        table: PhysAddr,
+        index: usize,
         flags: PageFlags,
         allocator: &mut impl FrameAllocator,
     ) -> Result<PhysAddr, MapError> {
-        if (*entry & PageFlags::PRESENT.bits()) != 0 {
-            if (*entry & HUGE_PAGE_BIT) != 0 {
+        let entry = self.read_entry(table, index);
+        if (entry & PageFlags::PRESENT.bits()) != 0 {
+            if (entry & HUGE_PAGE_BIT) != 0 {
                 return Err(MapError::HugePageEncountered);
             }
+            let mut updated = entry;
             if flags.contains(PageFlags::WRITABLE) {
-                *entry |= PageFlags::WRITABLE.bits();
+                updated |= PageFlags::WRITABLE.bits();
             }
             if flags.contains(PageFlags::USER) {
-                *entry |= PageFlags::USER.bits();
+                updated |= PageFlags::USER.bits();
             }
-            return Ok(PhysAddr::new(*entry & ADDR_MASK));
+            if updated != entry {
+                self.write_entry(table, index, updated);
+            }
+            return Ok(PhysAddr::new(entry & ADDR_MASK));
         }
 
         let frame = allocator
             .alloc_frame()
             .ok_or(MapError::FrameAllocationFailed)?;
         let phys = frame.start_address();
-        self.table_mut(phys).zero();
+        self.zero_table(phys);
 
         let mut new_flags = PageFlags::PRESENT.bits() | PageFlags::WRITABLE.bits();
         if flags.contains(PageFlags::USER) {
             new_flags |= PageFlags::USER.bits();
         }
-        *entry = phys.as_u64() | new_flags;
+        self.write_entry(table, index, phys.as_u64() | new_flags);
         Ok(phys)
     }
 
@@ -162,20 +239,20 @@ impl PageMapper for OffsetPageTable {
             return Err(MapError::NotAligned);
         }
 
-        let p4 = self.table_mut(self.pml4_phys);
-        let p3_phys = self.ensure_next_table(&mut p4.0[virt.p4_index()], flags, allocator)?;
-        let p3 = self.table_mut(p3_phys);
-        let p2_phys = self.ensure_next_table(&mut p3.0[virt.p3_index()], flags, allocator)?;
-        let p2 = self.table_mut(p2_phys);
-        let p1_phys = self.ensure_next_table(&mut p2.0[virt.p2_index()], flags, allocator)?;
-        let p1 = self.table_mut(p1_phys);
+        let p3_phys = self.ensure_next_table(self.pml4_phys, virt.p4_index(), flags, allocator)?;
+        let p2_phys = self.ensure_next_table(p3_phys, virt.p3_index(), flags, allocator)?;
+        let p1_phys = self.ensure_next_table(p2_phys, virt.p2_index(), flags, allocator)?;
 
-        let slot = &mut p1.0[virt.p1_index()];
-        if (*slot & PageFlags::PRESENT.bits()) != 0 {
+        let slot = self.read_entry(p1_phys, virt.p1_index());
+        if (slot & PageFlags::PRESENT.bits()) != 0 {
             return Err(MapError::AlreadyMapped);
         }
 
-        *slot = frame.start_address().as_u64() | flags.bits() | PageFlags::PRESENT.bits();
+        self.write_entry(
+            p1_phys,
+            virt.p1_index(),
+            frame.start_address().as_u64() | flags.bits() | PageFlags::PRESENT.bits(),
+        );
         invlpg(virt.as_u64());
         Ok(())
     }
@@ -185,41 +262,36 @@ impl PageMapper for OffsetPageTable {
             return Err(MapError::NotAligned);
         }
 
-        let p4 = self.table_ref(self.pml4_phys);
         let p3_phys = self
-            .next_table_if_present(p4.0[virt.p4_index()])?
+            .next_table_if_present(self.read_entry(self.pml4_phys, virt.p4_index()))?
             .ok_or(MapError::NotMapped)?;
-        let p3 = self.table_ref(p3_phys);
         let p2_phys = self
-            .next_table_if_present(p3.0[virt.p3_index()])?
+            .next_table_if_present(self.read_entry(p3_phys, virt.p3_index()))?
             .ok_or(MapError::NotMapped)?;
-        let p2 = self.table_ref(p2_phys);
         let p1_phys = self
-            .next_table_if_present(p2.0[virt.p2_index()])?
+            .next_table_if_present(self.read_entry(p2_phys, virt.p2_index()))?
             .ok_or(MapError::NotMapped)?;
-        let p1 = self.table_mut(p1_phys);
 
-        let slot = &mut p1.0[virt.p1_index()];
-        if (*slot & PageFlags::PRESENT.bits()) == 0 {
+        let slot = self.read_entry(p1_phys, virt.p1_index());
+        if (slot & PageFlags::PRESENT.bits()) == 0 {
             return Err(MapError::NotMapped);
         }
 
-        let frame = PhysFrame::from_start_address(PhysAddr::new(*slot & ADDR_MASK))
+        let frame = PhysFrame::from_start_address(PhysAddr::new(slot & ADDR_MASK))
             .ok_or(MapError::NotAligned)?;
-        *slot = 0;
+        self.write_entry(p1_phys, virt.p1_index(), 0);
         invlpg(virt.as_u64());
         Ok(frame)
     }
 
     fn translate(&self, virt: VirtAddr) -> Option<PhysAddr> {
-        let p4 = self.table_ref(self.pml4_phys);
-        let p4e = p4.0[virt.p4_index()];
+        let p4e = self.read_entry(self.pml4_phys, virt.p4_index());
         if (p4e & PageFlags::PRESENT.bits()) == 0 {
             return None;
         }
 
-        let p3 = self.table_ref(PhysAddr::new(p4e & ADDR_MASK));
-        let p3e = p3.0[virt.p3_index()];
+        let p3_phys = PhysAddr::new(p4e & ADDR_MASK);
+        let p3e = self.read_entry(p3_phys, virt.p3_index());
         if (p3e & PageFlags::PRESENT.bits()) == 0 {
             return None;
         }
@@ -229,8 +301,8 @@ impl PageMapper for OffsetPageTable {
             ));
         }
 
-        let p2 = self.table_ref(PhysAddr::new(p3e & ADDR_MASK));
-        let p2e = p2.0[virt.p2_index()];
+        let p2_phys = PhysAddr::new(p3e & ADDR_MASK);
+        let p2e = self.read_entry(p2_phys, virt.p2_index());
         if (p2e & PageFlags::PRESENT.bits()) == 0 {
             return None;
         }
@@ -240,8 +312,8 @@ impl PageMapper for OffsetPageTable {
             ));
         }
 
-        let p1 = self.table_ref(PhysAddr::new(p2e & ADDR_MASK));
-        let p1e = p1.0[virt.p1_index()];
+        let p1_phys = PhysAddr::new(p2e & ADDR_MASK);
+        let p1e = self.read_entry(p1_phys, virt.p1_index());
         if (p1e & PageFlags::PRESENT.bits()) == 0 {
             return None;
         }
@@ -249,4 +321,3 @@ impl PageMapper for OffsetPageTable {
         Some(PhysAddr::new((p1e & ADDR_MASK) + virt.page_offset()))
     }
 }
-

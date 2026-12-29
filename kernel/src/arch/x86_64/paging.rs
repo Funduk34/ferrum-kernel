@@ -14,6 +14,17 @@ pub fn read_cr3() -> u64 {
 }
 
 #[inline]
+pub unsafe fn write_cr3(phys: u64) {
+    unsafe {
+        asm!(
+            "mov cr3, {val}",
+            val = in(reg) phys,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[inline]
 pub fn invlpg(addr: u64) {
     unsafe {
         asm!(
@@ -23,4 +34,3 @@ pub fn invlpg(addr: u64) {
         );
     }
 }
-

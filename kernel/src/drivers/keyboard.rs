@@ -23,7 +23,10 @@ impl Ps2Keyboard {
 
     pub fn flush(&self) {
         unsafe {
-            while (inb(PS2_STATUS_PORT) & 1) != 0 {
+            for _ in 0..1024 {
+                if (inb(PS2_STATUS_PORT) & 1) == 0 {
+                    break;
+                }
                 let _ = inb(PS2_DATA_PORT);
             }
         }

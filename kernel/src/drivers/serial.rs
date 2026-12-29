@@ -1,4 +1,5 @@
 use core::fmt;
+use core::hint::spin_loop;
 
 use crate::arch::x86_64::port::{inb, outb};
 use crate::drivers::SerialDevice;
@@ -11,6 +12,7 @@ const LINE_CONTROL_OFFSET: u16 = 3;
 const MODEM_CONTROL_OFFSET: u16 = 4;
 const LINE_STATUS_OFFSET: u16 = 5;
 const TRANSMIT_EMPTY_BIT: u8 = 0x20;
+const MAX_WAIT_SPINS: u32 = 100_000;
 
 pub struct Uart16550 {
     base_port: u16,
@@ -27,6 +29,16 @@ impl Uart16550 {
 
     fn is_transmit_empty(&self) -> bool {
         unsafe { inb(self.base_port + LINE_STATUS_OFFSET) & TRANSMIT_EMPTY_BIT != 0 }
+    }
+
+    fn wait_transmit_empty(&self) -> bool {
+        for _ in 0..MAX_WAIT_SPINS {
+            if self.is_transmit_empty() {
+                return true;
+            }
+            spin_loop();
+        }
+        false
     }
 }
 
@@ -49,12 +61,16 @@ impl SerialDevice for Uart16550 {
             self.init();
         }
         if byte == b'\n' {
-            while !self.is_transmit_empty() {}
+            if !self.wait_transmit_empty() {
+                return;
+            }
             unsafe {
                 outb(self.base_port, b'\r');
             }
         }
-        while !self.is_transmit_empty() {}
+        if !self.wait_transmit_empty() {
+            return;
+        }
         unsafe {
             outb(self.base_port, byte);
         }
@@ -69,4 +85,3 @@ impl fmt::Write for Uart16550 {
         Ok(())
     }
 }
-

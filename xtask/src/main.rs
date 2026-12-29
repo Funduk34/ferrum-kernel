@@ -123,6 +123,8 @@ fn run_qemu() -> Result<(), String> {
             "q35",
             "-m",
             "256M",
+            "-cpu",
+            "max",
             "-serial",
             "stdio",
             "-no-reboot",

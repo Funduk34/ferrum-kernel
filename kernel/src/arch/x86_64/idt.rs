@@ -2,12 +2,17 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::size_of;
 
-use crate::arch::x86_64::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CODE_SELECTOR};
+use crate::arch::x86_64::gdt::{
+    CRITICAL_FAULT_IST_INDEX, DOUBLE_FAULT_IST_INDEX, KERNEL_CODE_SELECTOR,
+};
 use crate::arch::x86_64::interrupts;
 
 const IDT_ENTRIES: usize = 256;
 const INTERRUPT_GATE_ATTR: u8 = 0x8E;
+const DEBUG_VECTOR: usize = 1;
+const NMI_VECTOR: usize = 2;
 const DOUBLE_FAULT_VECTOR: usize = 8;
+const MACHINE_CHECK_VECTOR: usize = 18;
 
 #[repr(transparent)]
 struct SyncCell<T>(UnsafeCell<T>);
@@ -80,10 +85,10 @@ pub fn init() {
         let idt = &mut *IDT.get();
         let stubs = interrupts::exception_stub_table();
         for (vector, &stub) in stubs.iter().enumerate() {
-            let ist = if vector == DOUBLE_FAULT_VECTOR {
-                DOUBLE_FAULT_IST_INDEX
-            } else {
-                0
+            let ist = match vector {
+                DOUBLE_FAULT_VECTOR => DOUBLE_FAULT_IST_INDEX,
+                DEBUG_VECTOR | NMI_VECTOR | MACHINE_CHECK_VECTOR => CRITICAL_FAULT_IST_INDEX,
+                _ => 0,
             };
             idt.0[vector] = IdtEntry::new(stub, ist);
         }

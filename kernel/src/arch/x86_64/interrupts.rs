@@ -1,7 +1,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
 
-use crate::arch::x86_64::{halt_loop, pic, pit, syscall};
+use crate::arch::x86_64::{cpu, halt_loop, pic, pit, syscall};
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 
 const EXCEPTION_COUNT: usize = 32;
@@ -92,6 +92,8 @@ fn exception_name(vector: u64) -> &'static str {
 }
 
 extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
+    cpu::clear_ac();
+
     if frame.vector >= IRQ_BASE_VECTOR && frame.vector < IRQ_BASE_VECTOR + IRQ_COUNT as u64 {
         let irq = (frame.vector - IRQ_BASE_VECTOR) as u8;
         match irq {
@@ -124,7 +126,7 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
         let _ = writeln!(serial, "cr2={:#x}", read_cr2());
     }
 
-    if from_user {
+    if from_user && frame.vector != 2 {
         syscall::abort_user(128 + frame.vector);
     }
 

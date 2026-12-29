@@ -35,6 +35,18 @@ impl FramebufferConsole {
         }
         let width = fb.width() as usize;
         let height = fb.height() as usize;
+        let pitch = fb.pitch() as usize;
+        let min_pitch = width.checked_mul(4)?;
+        if pitch < min_pitch || !pitch.is_multiple_of(4) {
+            return None;
+        }
+        let _ = height.checked_mul(pitch)?;
+        let red_shift = fb.red_mask_shift();
+        let green_shift = fb.green_mask_shift();
+        let blue_shift = fb.blue_mask_shift();
+        if red_shift >= 32 || green_shift >= 32 || blue_shift >= 32 {
+            return None;
+        }
         let cols = width.saturating_sub(PAD_X * 2) / CELL_W;
         let rows = height.saturating_sub(PAD_Y * 2) / CELL_H;
         if cols == 0 || rows == 0 {
@@ -44,10 +56,10 @@ impl FramebufferConsole {
             addr: fb.addr(),
             width,
             height,
-            pitch: fb.pitch() as usize,
-            red_shift: fb.red_mask_shift(),
-            green_shift: fb.green_mask_shift(),
-            blue_shift: fb.blue_mask_shift(),
+            pitch,
+            red_shift,
+            green_shift,
+            blue_shift,
             cols,
             rows,
             col: 0,
@@ -151,7 +163,10 @@ impl DisplayConsole for FramebufferConsole {
             '\n' => self.newline(),
             '\r' => self.col = 0,
             '\t' => {
-                let next = (self.col + 4) & !3;
+                if self.col >= self.cols {
+                    self.newline();
+                }
+                let next = ((self.col + 4) & !3).min(self.cols);
                 while self.col < next {
                     self.put_char(' ');
                 }

@@ -8,6 +8,7 @@ pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
 pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 pub const TSS_SELECTOR: u16 = 0x28;
 pub const DOUBLE_FAULT_IST_INDEX: u8 = 1;
+pub const CRITICAL_FAULT_IST_INDEX: u8 = 2;
 
 const STACK_SIZE: usize = 16 * 1024;
 const KERNEL_CODE_DESC: u64 = 0x00AF_9A00_0000_FFFF;
@@ -78,6 +79,7 @@ struct DescriptorTablePointer {
 }
 
 static DOUBLE_FAULT_STACK: SyncCell<AlignedStack> = SyncCell::new(AlignedStack([0; STACK_SIZE]));
+static CRITICAL_FAULT_STACK: SyncCell<AlignedStack> = SyncCell::new(AlignedStack([0; STACK_SIZE]));
 static PRIVILEGE_STACK: SyncCell<AlignedStack> = SyncCell::new(AlignedStack([0; STACK_SIZE]));
 static TSS: SyncCell<Tss> = SyncCell::new(Tss::new());
 
@@ -108,10 +110,12 @@ pub fn kernel_rsp0() -> u64 {
 pub fn init() {
     unsafe {
         let df_end = (DOUBLE_FAULT_STACK.get() as u64) + STACK_SIZE as u64;
+        let crit_end = (CRITICAL_FAULT_STACK.get() as u64) + STACK_SIZE as u64;
         let rsp0 = kernel_rsp0();
         let tss = &mut *TSS.get();
         tss.rsp[0] = rsp0;
         tss.ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = df_end;
+        tss.ist[(CRITICAL_FAULT_IST_INDEX - 1) as usize] = crit_end;
 
         let tss_base = tss as *const Tss as u64;
         let tss_limit = (size_of::<Tss>() - 1) as u64;

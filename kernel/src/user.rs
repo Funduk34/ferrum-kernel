@@ -3,6 +3,7 @@ use core::ptr;
 use core::slice;
 
 use crate::arch::x86_64::syscall;
+use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
 
 const USER_CODE_BASE: u64 = 0x0000_0000_0040_0000;
@@ -18,12 +19,17 @@ unsafe extern "C" {
 fn run_raw_user_program(
     start: *const u8,
     end: *const u8,
-    vmm: &mut impl PageMapper,
+    kernel_vmm: &OffsetPageTable,
     pmm: &mut impl FrameAllocator,
     hhdm_offset: u64,
-) -> u64 {
+) -> (u64, u64) {
     let prog_len = (end as usize) - (start as usize);
     assert!(prog_len > 0 && prog_len <= PAGE_SIZE as usize);
+
+    let mut user_vmm = kernel_vmm
+        .create_user_address_space(pmm)
+        .expect("create user address space failed");
+    let user_pml4 = user_vmm.pml4_address().as_u64();
 
     let code_frame = pmm.alloc_frame().expect("alloc user code frame failed");
     let stack_frame = pmm.alloc_frame().expect("alloc user stack frame failed");
@@ -45,44 +51,61 @@ fn run_raw_user_program(
     let code_virt = VirtAddr::new(USER_CODE_BASE);
     let stack_virt = VirtAddr::new(USER_STACK_BASE);
 
-    vmm.map_page(code_virt, code_frame, code_flags, pmm)
+    user_vmm
+        .map_page(code_virt, code_frame, code_flags, pmm)
         .expect("map user code failed");
-    vmm.map_page(stack_virt, stack_frame, stack_flags, pmm)
+    user_vmm
+        .map_page(stack_virt, stack_frame, stack_flags, pmm)
         .expect("map user stack failed");
 
-    let exit_code = unsafe { syscall::run_user(USER_CODE_BASE, USER_STACK_BASE + PAGE_SIZE) };
+    assert_eq!(kernel_vmm.translate(code_virt), None);
 
-    let unmapped_code = vmm.unmap_page(code_virt).expect("unmap user code failed");
-    let unmapped_stack = vmm.unmap_page(stack_virt).expect("unmap user stack failed");
+    unsafe {
+        user_vmm.switch_to();
+    }
+    let exit_code = unsafe { syscall::run_user(USER_CODE_BASE, USER_STACK_BASE + PAGE_SIZE) };
+    unsafe {
+        kernel_vmm.switch_to();
+    }
+
+    let unmapped_code = user_vmm
+        .unmap_page(code_virt)
+        .expect("unmap user code failed");
+    let unmapped_stack = user_vmm
+        .unmap_page(stack_virt)
+        .expect("unmap user stack failed");
     pmm.dealloc_frame(unmapped_code);
     pmm.dealloc_frame(unmapped_stack);
+    unsafe {
+        user_vmm.destroy_user_address_space(pmm);
+    }
 
-    exit_code
+    (exit_code, user_pml4)
 }
 
 pub fn run_ring3_self_test(
-    vmm: &mut impl PageMapper,
+    kernel_vmm: &OffsetPageTable,
     pmm: &mut impl FrameAllocator,
     hhdm_offset: u64,
-) -> u64 {
+) -> (u64, u64) {
     run_raw_user_program(
         &raw const ferrum_user_prog_start,
         &raw const ferrum_user_prog_end,
-        vmm,
+        kernel_vmm,
         pmm,
         hhdm_offset,
     )
 }
 
 pub fn run_ring3_fault_test(
-    vmm: &mut impl PageMapper,
+    kernel_vmm: &OffsetPageTable,
     pmm: &mut impl FrameAllocator,
     hhdm_offset: u64,
-) -> u64 {
+) -> (u64, u64) {
     run_raw_user_program(
         &raw const ferrum_user_fault_start,
         &raw const ferrum_user_fault_end,
-        vmm,
+        kernel_vmm,
         pmm,
         hhdm_offset,
     )
@@ -112,6 +135,9 @@ global_asm!(
     "    jne 1f",
     "    mov eax, 60",
     "    mov edi, 42",
+    "    pushfq",
+    "    or qword ptr [rsp], 0x100",
+    "    popfq",
     "    syscall",
     "1:",
     "    mov eax, 60",

@@ -6,7 +6,13 @@ pub const IA32_LSTAR: u32 = 0xC000_0082;
 pub const IA32_SFMASK: u32 = 0xC000_0084;
 
 pub const EFER_SCE: u64 = 1 << 0;
+pub const EFER_NXE: u64 = 1 << 11;
+
+pub const FMASK_TF: u64 = 1 << 8;
 pub const FMASK_IF: u64 = 1 << 9;
+pub const FMASK_DF: u64 = 1 << 10;
+pub const FMASK_NT: u64 = 1 << 14;
+pub const FMASK_AC: u64 = 1 << 18;
 
 #[inline]
 pub unsafe fn rdmsr(msr: u32) -> u64 {
@@ -38,4 +44,3 @@ pub unsafe fn wrmsr(msr: u32, value: u64) {
         );
     }
 }
-

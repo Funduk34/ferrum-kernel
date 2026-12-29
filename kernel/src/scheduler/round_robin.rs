@@ -1,18 +1,14 @@
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::scheduler::{Scheduler, TaskId, TaskState, task_trampoline};
-
-const TASK_STACK_U128_LEN: usize = 1024;
-const TASK_STACK_BYTES: usize = TASK_STACK_U128_LEN * 16;
+use crate::scheduler::{Scheduler, TaskId, TaskStack, TaskState, task_trampoline};
 
 struct Task {
     id: TaskId,
     state: TaskState,
     rsp: u64,
     entry: Option<fn()>,
-    _stack: Option<Box<[u128]>>,
+    _stack: Option<TaskStack>,
 }
 
 pub struct RoundRobinScheduler {
@@ -60,9 +56,8 @@ impl RoundRobinScheduler {
             .any(|(idx, task)| idx != self.current && task.state == TaskState::Ready)
     }
 
-    fn init_stack(stack: &mut [u128]) -> u64 {
-        let base = stack.as_mut_ptr() as u64;
-        let top = (base + TASK_STACK_BYTES as u64) & !0xFu64;
+    fn init_stack(stack_top: u64) -> u64 {
+        let top = stack_top & !0xFu64;
         let entry_addr = task_trampoline as *const () as u64;
 
         unsafe {
@@ -81,13 +76,12 @@ impl RoundRobinScheduler {
 }
 
 impl Scheduler for RoundRobinScheduler {
-    fn spawn(&mut self, entry: fn()) -> TaskId {
+    fn spawn(&mut self, entry: fn(), stack: TaskStack) -> TaskId {
         if self.tasks.is_empty() {
             self.init_kernel_task();
         }
         let id = TaskId(self.tasks.len());
-        let mut stack = vec![0u128; TASK_STACK_U128_LEN].into_boxed_slice();
-        let initial_rsp = Self::init_stack(&mut stack);
+        let initial_rsp = Self::init_stack(stack.top);
         let task = Box::new(Task {
             id,
             state: TaskState::Ready,
@@ -135,4 +129,3 @@ impl Scheduler for RoundRobinScheduler {
             .unwrap_or(TaskId(0))
     }
 }
-

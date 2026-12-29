@@ -1,5 +1,6 @@
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,6 +33,7 @@ impl<T> SpinLock<T> {
         SpinLockGuard {
             lock: self,
             restore_irqs,
+            _not_send: PhantomData,
         }
     }
 }
@@ -39,6 +41,7 @@ impl<T> SpinLock<T> {
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     restore_irqs: bool,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
