@@ -6,6 +6,7 @@ extern crate alloc;
 mod arch;
 mod drivers;
 mod memory;
+mod scheduler;
 mod sync;
 
 use alloc::boxed::Box;
@@ -114,6 +115,8 @@ pub extern "C" fn _start() -> ! {
     pit::sleep_ticks(10);
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
+    scheduler_self_test(&mut serial);
+
     let mut console = FRAMEBUFFER_REQUEST
         .get_response()
         .and_then(|response| response.framebuffers().next())
@@ -138,6 +141,7 @@ pub extern "C" fn _start() -> ! {
         let _ = writeln!(con, "vmm:    pml4 @ {:#x}", vmm.pml4_address().as_u64());
         let _ = writeln!(con, "heap:   {} KiB ready", initial.total_bytes / 1024);
         let _ = writeln!(con, "irq:    pic 32..47, pit 100 Hz, ps/2 ready");
+        let _ = writeln!(con, "sched:  round-robin ready (task {})", scheduler::current_task().0);
         let _ = writeln!(con);
         con.set_fg(0xc8, 0x4b, 0x24);
         let _ = write!(con, "> ");
@@ -276,6 +280,47 @@ fn heap_self_test(serial: &mut Uart16550) {
         serial,
         "heap self-test ok (box={:#x}, vec_sum={}, str_len={}, peak_used={}, after_used={}, blocks={})",
         boxed_value, vec_sum, text_len, peak_used, after.used_bytes, after.free_blocks,
+    );
+}
+
+fn task_a() {
+    let mut serial = Uart16550::new(COM1_PORT);
+    for step in 1..=3 {
+        let _ = writeln!(
+            serial,
+            "task {} (a): step {}",
+            scheduler::current_task().0,
+            step
+        );
+        scheduler::yield_now();
+    }
+}
+
+fn task_b() {
+    let mut serial = Uart16550::new(COM1_PORT);
+    for step in 1..=3 {
+        let _ = writeln!(
+            serial,
+            "task {} (b): step {}",
+            scheduler::current_task().0,
+            step
+        );
+        scheduler::yield_now();
+    }
+}
+
+fn scheduler_self_test(serial: &mut Uart16550) {
+    scheduler::init();
+    let id_a = scheduler::spawn(task_a);
+    let id_b = scheduler::spawn(task_b);
+    let _ = writeln!(serial, "scheduler spawned tasks {} and {}", id_a.0, id_b.0);
+    while scheduler::has_ready_tasks() {
+        scheduler::yield_now();
+    }
+    let _ = writeln!(
+        serial,
+        "scheduler self-test ok (current={})",
+        scheduler::current_task().0
     );
 }
 
