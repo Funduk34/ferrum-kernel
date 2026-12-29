@@ -3,16 +3,21 @@
 
 mod arch;
 mod drivers;
+mod memory;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
 use limine::framebuffer::Framebuffer;
-use limine::request::{FramebufferRequest, RequestsEndMarker, RequestsStartMarker};
+use limine::request::{
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
+};
 
 use crate::arch::halt_loop;
 use crate::drivers::SerialDevice;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
+use crate::memory::pmm::BitmapFrameAllocator;
+use crate::memory::{FrameAllocator, PAGE_SIZE, PhysFrame};
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -21,6 +26,14 @@ static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static BASE_REVISION: BaseRevision = BaseRevision::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -44,6 +57,26 @@ pub extern "C" fn _start() -> ! {
     arch::init();
     let _ = writeln!(serial, "gdt/tss/idt initialized");
 
+    let hhdm_offset = HHDM_REQUEST.get_response().expect("missing hhdm").offset();
+    let mmap = MEMORY_MAP_REQUEST
+        .get_response()
+        .expect("missing memory map");
+    let _ = writeln!(serial, "hhdm offset: {hhdm_offset:#x}");
+    let _ = writeln!(serial, "memory map entries: {}", mmap.entries().len());
+
+    let mut pmm = BitmapFrameAllocator::init(mmap.entries(), hhdm_offset)
+        .expect("pmm initialization failed");
+    let _ = writeln!(
+        serial,
+        "pmm: usable={} MiB ({} frames), free={}, used={}, bitmap={} bytes @ {:#x}",
+        pmm.usable_bytes() / (1024 * 1024),
+        pmm.usable_frames(),
+        pmm.free_frames(),
+        pmm.used_frames(),
+        pmm.bitmap_bytes(),
+        pmm.bitmap_phys().as_u64(),
+    );
+    pmm_self_test(&mut pmm, &mut serial);
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()
     {
@@ -58,6 +91,29 @@ pub extern "C" fn _start() -> ! {
     }
 
     halt_loop();
+}
+
+fn pmm_self_test(pmm: &mut BitmapFrameAllocator, serial: &mut Uart16550) {
+    let initial_free = pmm.free_frames();
+    let a = pmm.alloc_frame().expect("alloc frame a failed");
+    let b = pmm.alloc_frame().expect("alloc frame b failed");
+    assert_ne!(a, b);
+    assert!(a.start_address().is_aligned(PAGE_SIZE));
+    assert!(b.start_address().is_aligned(PAGE_SIZE));
+    assert_eq!(PhysFrame::from_start_address(a.start_address()), Some(a));
+    pmm.dealloc_frame(a);
+    let c = pmm.alloc_frame().expect("alloc frame c failed");
+    assert_eq!(c, a);
+    pmm.dealloc_frame(b);
+    pmm.dealloc_frame(c);
+    assert_eq!(pmm.free_frames(), initial_free);
+    let _ = writeln!(
+        serial,
+        "pmm self-test ok (a={:#x}, b={:#x}, reused={:#x})",
+        a.start_address().as_u64(),
+        b.start_address().as_u64(),
+        c.start_address().as_u64(),
+    );
 }
 
 fn pack_rgb(fb: &Framebuffer<'_>, r: u8, g: u8, b: u8) -> u32 {
