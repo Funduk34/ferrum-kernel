@@ -4,6 +4,7 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
+use limine::framebuffer::Framebuffer;
 use limine::request::{FramebufferRequest, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -26,11 +27,52 @@ static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 pub extern "C" fn _start() -> ! {
     assert!(BASE_REVISION.is_supported());
 
-    if let Some(response) = FRAMEBUFFER_REQUEST.get_response() {
-        let _ = response.framebuffers().next();
+    if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
+        && let Some(fb) = response.framebuffers().next()
+    {
+        draw_boot_screen(&fb);
     }
 
     halt_loop();
+}
+
+fn pack_rgb(fb: &Framebuffer<'_>, r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << fb.red_mask_shift())
+        | ((g as u32) << fb.green_mask_shift())
+        | ((b as u32) << fb.blue_mask_shift())
+}
+
+fn draw_boot_screen(fb: &Framebuffer<'_>) {
+    if fb.bpp() != 32 {
+        return;
+    }
+
+    let width = fb.width() as usize;
+    let height = fb.height() as usize;
+    let pitch = fb.pitch() as usize;
+    let base = fb.addr();
+    let bg = pack_rgb(fb, 0x12, 0x15, 0x1c);
+    let accent = pack_rgb(fb, 0xc8, 0x4b, 0x24);
+
+    let rect_x0 = width / 4;
+    let rect_x1 = width - rect_x0;
+    let rect_y0 = height / 2 - 24;
+    let rect_y1 = height / 2 + 24;
+
+    for y in 0..height {
+        let row = unsafe { base.add(y * pitch) as *mut u32 };
+        let in_y = y >= rect_y0 && y < rect_y1;
+        for x in 0..width {
+            let color = if in_y && x >= rect_x0 && x < rect_x1 {
+                accent
+            } else {
+                bg
+            };
+            unsafe {
+                row.add(x).write_volatile(color);
+            }
+        }
+    }
 }
 
 #[panic_handler]
