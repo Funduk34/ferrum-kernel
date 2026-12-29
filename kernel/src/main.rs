@@ -8,6 +8,7 @@ mod drivers;
 mod memory;
 mod scheduler;
 mod sync;
+mod user;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -20,7 +21,7 @@ use limine::request::{
 };
 
 use crate::arch::halt_loop;
-use crate::arch::x86_64::{halt_once, pic, pit};
+use crate::arch::x86_64::{halt_once, pic, pit, syscall};
 use crate::drivers::framebuffer::FramebufferConsole;
 use crate::drivers::keyboard::Ps2Keyboard;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
@@ -117,6 +118,11 @@ pub extern "C" fn _start() -> ! {
 
     scheduler_self_test(&mut serial);
 
+    syscall::init();
+    let ring3_exit = user::run_ring3_self_test(&mut vmm, &mut pmm, hhdm_offset);
+    assert_eq!(ring3_exit, 42);
+    let _ = writeln!(serial, "ring3 self-test ok (exit_code={ring3_exit})");
+
     let mut console = FRAMEBUFFER_REQUEST
         .get_response()
         .and_then(|response| response.framebuffers().next())
@@ -142,6 +148,7 @@ pub extern "C" fn _start() -> ! {
         let _ = writeln!(con, "heap:   {} KiB ready", initial.total_bytes / 1024);
         let _ = writeln!(con, "irq:    pic 32..47, pit 100 Hz, ps/2 ready");
         let _ = writeln!(con, "sched:  round-robin ready (task {})", scheduler::current_task().0);
+        let _ = writeln!(con, "user:   ring3 syscall ok (exit={ring3_exit})");
         let _ = writeln!(con);
         con.set_fg(0xc8, 0x4b, 0x24);
         let _ = write!(con, "> ");

@@ -1,0 +1,147 @@
+use core::arch::global_asm;
+use core::fmt::Write;
+use core::slice;
+use core::str;
+
+use crate::arch::x86_64::gdt::{self, KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR};
+use crate::arch::x86_64::msr::{
+    EFER_SCE, FMASK_IF, IA32_EFER, IA32_LSTAR, IA32_SFMASK, IA32_STAR, rdmsr, wrmsr,
+};
+use crate::drivers::serial::{COM1_PORT, Uart16550};
+
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_EXIT: u64 = 60;
+
+const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
+const MAX_WRITE_LEN: usize = 4096;
+const SYSRET_BASE_SELECTOR: u64 = 0x10;
+
+#[unsafe(no_mangle)]
+static mut FERRUM_KERNEL_SYSCALL_RSP: u64 = 0;
+
+#[unsafe(no_mangle)]
+static mut FERRUM_USER_RSP_SAVE: u64 = 0;
+
+#[unsafe(no_mangle)]
+static mut FERRUM_KERNEL_RETURN_RSP: u64 = 0;
+
+unsafe extern "C" {
+    fn ferrum_syscall_entry();
+    fn ferrum_enter_user(entry: u64, user_rsp: u64) -> u64;
+    fn ferrum_exit_to_kernel(code: u64) -> !;
+}
+
+pub fn init() {
+    unsafe {
+        FERRUM_KERNEL_SYSCALL_RSP = gdt::kernel_rsp0();
+
+        let efer = rdmsr(IA32_EFER) | EFER_SCE;
+        wrmsr(IA32_EFER, efer);
+
+        let star = ((KERNEL_CODE_SELECTOR as u64) << 32) | (SYSRET_BASE_SELECTOR << 48);
+        wrmsr(IA32_STAR, star);
+
+        wrmsr(IA32_LSTAR, ferrum_syscall_entry as *const () as u64);
+        wrmsr(IA32_SFMASK, FMASK_IF);
+    }
+}
+
+pub unsafe fn run_user(entry: u64, user_rsp: u64) -> u64 {
+    unsafe { ferrum_enter_user(entry, user_rsp) }
+}
+
+extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64) -> u64 {
+    match num {
+        SYS_WRITE => sys_write(arg1, arg2),
+        SYS_EXIT => unsafe { ferrum_exit_to_kernel(arg1) },
+        _ => u64::MAX,
+    }
+}
+
+fn sys_write(ptr: u64, len: u64) -> u64 {
+    let len = len as usize;
+    if len == 0 {
+        return 0;
+    }
+    if len > MAX_WRITE_LEN {
+        return u64::MAX;
+    }
+    let Some(end) = ptr.checked_add(len as u64) else {
+        return u64::MAX;
+    };
+    if ptr >= USER_ADDR_LIMIT || end > USER_ADDR_LIMIT {
+        return u64::MAX;
+    }
+
+    let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len) };
+    let Ok(text) = str::from_utf8(bytes) else {
+        return u64::MAX;
+    };
+
+    let mut serial = Uart16550::new(COM1_PORT);
+    let _ = write!(serial, "{text}");
+    len as u64
+}
+
+global_asm!(
+    ".global ferrum_enter_user",
+    "ferrum_enter_user:",
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov [rip + FERRUM_KERNEL_RETURN_RSP], rsp",
+    "    push {user_ds}",
+    "    push rsi",
+    "    push 0x202",
+    "    push {user_cs}",
+    "    push rdi",
+    "    iretq",
+    ".global ferrum_exit_to_kernel",
+    "ferrum_exit_to_kernel:",
+    "    mov rax, rdi",
+    "    mov rsp, [rip + FERRUM_KERNEL_RETURN_RSP]",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+    ".global ferrum_syscall_entry",
+    "ferrum_syscall_entry:",
+    "    mov [rip + FERRUM_USER_RSP_SAVE], rsp",
+    "    mov rsp, [rip + FERRUM_KERNEL_SYSCALL_RSP]",
+    "    push qword ptr [rip + FERRUM_USER_RSP_SAVE]",
+    "    push r11",
+    "    push rcx",
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    sub rsp, 8",
+    "    mov rdx, rsi",
+    "    mov rsi, rdi",
+    "    mov rdi, rax",
+    "    cld",
+    "    call {dispatch}",
+    "    add rsp, 8",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    pop rcx",
+    "    pop r11",
+    "    pop rsp",
+    "    sysretq",
+    user_ds = const USER_DATA_SELECTOR as u64,
+    user_cs = const USER_CODE_SELECTOR as u64,
+    dispatch = sym syscall_dispatch,
+);
+

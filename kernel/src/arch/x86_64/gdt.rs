@@ -4,12 +4,16 @@ use core::mem::size_of;
 
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
-pub const TSS_SELECTOR: u16 = 0x18;
+pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
+pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
+pub const TSS_SELECTOR: u16 = 0x28;
 pub const DOUBLE_FAULT_IST_INDEX: u8 = 1;
 
-const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
+const STACK_SIZE: usize = 16 * 1024;
 const KERNEL_CODE_DESC: u64 = 0x00AF_9A00_0000_FFFF;
 const KERNEL_DATA_DESC: u64 = 0x00CF_9200_0000_FFFF;
+const USER_DATA_DESC: u64 = 0x00CF_F200_0000_FFFF;
+const USER_CODE_DESC: u64 = 0x00AF_FA00_0000_FFFF;
 
 #[repr(transparent)]
 struct SyncCell<T>(UnsafeCell<T>);
@@ -27,7 +31,7 @@ impl<T> SyncCell<T> {
 }
 
 #[repr(C, align(16))]
-struct AlignedStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+struct AlignedStack([u8; STACK_SIZE]);
 
 #[repr(C, packed)]
 struct Tss {
@@ -61,6 +65,8 @@ struct Gdt {
     null: u64,
     kernel_code: u64,
     kernel_data: u64,
+    user_data: u64,
+    user_code: u64,
     tss_low: u64,
     tss_high: u64,
 }
@@ -71,15 +77,16 @@ struct DescriptorTablePointer {
     base: u64,
 }
 
-static DOUBLE_FAULT_STACK: SyncCell<AlignedStack> =
-    SyncCell::new(AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]));
-
+static DOUBLE_FAULT_STACK: SyncCell<AlignedStack> = SyncCell::new(AlignedStack([0; STACK_SIZE]));
+static PRIVILEGE_STACK: SyncCell<AlignedStack> = SyncCell::new(AlignedStack([0; STACK_SIZE]));
 static TSS: SyncCell<Tss> = SyncCell::new(Tss::new());
 
 static GDT: SyncCell<Gdt> = SyncCell::new(Gdt {
     null: 0,
     kernel_code: KERNEL_CODE_DESC,
     kernel_data: KERNEL_DATA_DESC,
+    user_data: USER_DATA_DESC,
+    user_code: USER_CODE_DESC,
     tss_low: 0,
     tss_high: 0,
 });
@@ -94,12 +101,17 @@ fn encode_tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
     (low, high)
 }
 
+pub fn kernel_rsp0() -> u64 {
+    (PRIVILEGE_STACK.get() as u64) + STACK_SIZE as u64
+}
+
 pub fn init() {
     unsafe {
-        let stack_start = DOUBLE_FAULT_STACK.get() as u64;
-        let stack_end = stack_start + DOUBLE_FAULT_STACK_SIZE as u64;
+        let df_end = (DOUBLE_FAULT_STACK.get() as u64) + STACK_SIZE as u64;
+        let rsp0 = kernel_rsp0();
         let tss = &mut *TSS.get();
-        tss.ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = stack_end;
+        tss.rsp[0] = rsp0;
+        tss.ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = df_end;
 
         let tss_base = tss as *const Tss as u64;
         let tss_limit = (size_of::<Tss>() - 1) as u64;
@@ -141,4 +153,3 @@ pub fn init() {
         );
     }
 }
-
