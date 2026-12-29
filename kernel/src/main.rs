@@ -1,11 +1,18 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
+mod arch;
+mod drivers;
+
+use core::fmt::Write;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
 use limine::framebuffer::Framebuffer;
 use limine::request::{FramebufferRequest, RequestsEndMarker, RequestsStartMarker};
+
+use crate::arch::halt_loop;
+use crate::drivers::SerialDevice;
+use crate::drivers::serial::{COM1_PORT, Uart16550};
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -25,11 +32,25 @@ static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    let mut serial = Uart16550::new(COM1_PORT);
+    serial.init();
+    let _ = writeln!(serial, "ferrum kernel started");
+
     assert!(BASE_REVISION.is_supported());
+    if let Some(rev) = BASE_REVISION.loaded_revision() {
+        let _ = writeln!(serial, "limine base revision: {rev}");
+    }
 
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()
     {
+        let _ = writeln!(
+            serial,
+            "framebuffer: {}x{} {}bpp",
+            fb.width(),
+            fb.height(),
+            fb.bpp()
+        );
         draw_boot_screen(&fb);
     }
 
@@ -76,14 +97,8 @@ fn draw_boot_screen(fb: &Framebuffer<'_>) {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    let mut serial = Uart16550::new(COM1_PORT);
+    let _ = writeln!(serial, "panic: {info}");
     halt_loop();
-}
-
-fn halt_loop() -> ! {
-    loop {
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
 }
