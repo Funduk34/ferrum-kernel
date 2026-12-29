@@ -14,15 +14,16 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
-use limine::framebuffer::Framebuffer;
 use limine::request::{
     FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
 };
 
 use crate::arch::halt_loop;
-use crate::arch::x86_64::{pic, pit};
-use crate::drivers::SerialDevice;
+use crate::arch::x86_64::{halt_once, pic, pit};
+use crate::drivers::framebuffer::FramebufferConsole;
+use crate::drivers::keyboard::Ps2Keyboard;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
+use crate::drivers::{DisplayConsole, InputDevice, SerialDevice};
 use crate::memory::heap;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
@@ -59,9 +60,8 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(serial, "ferrum kernel started");
 
     assert!(BASE_REVISION.is_supported());
-    if let Some(rev) = BASE_REVISION.loaded_revision() {
-        let _ = writeln!(serial, "limine base revision: {rev}");
-    }
+    let base_rev = BASE_REVISION.loaded_revision().unwrap_or(0);
+    let _ = writeln!(serial, "limine base revision: {base_rev}");
 
     arch::init();
     let _ = writeln!(serial, "gdt/tss/idt initialized");
@@ -103,28 +103,77 @@ pub extern "C" fn _start() -> ! {
     );
     heap_self_test(&mut serial);
 
+    let mut keyboard = Ps2Keyboard::new();
+    keyboard.flush();
     pic::remap();
     pit::init(100);
     pic::unmask(0);
+    pic::unmask(1);
     arch::enable_interrupts();
-    let _ = writeln!(serial, "interrupts enabled (pic 32..47, pit=100 Hz)");
+    let _ = writeln!(serial, "interrupts enabled (pic 32..47, pit=100 Hz, ps2 irq1)");
     pit::sleep_ticks(10);
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
-    if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
-        && let Some(fb) = response.framebuffers().next()
-    {
-        let _ = writeln!(
-            serial,
-            "framebuffer: {}x{} {}bpp",
-            fb.width(),
-            fb.height(),
-            fb.bpp()
-        );
-        draw_boot_screen(&fb);
+    let mut console = FRAMEBUFFER_REQUEST
+        .get_response()
+        .and_then(|response| response.framebuffers().next())
+        .and_then(|fb| {
+            let _ = writeln!(
+                serial,
+                "framebuffer: {}x{} {}bpp",
+                fb.width(),
+                fb.height(),
+                fb.bpp()
+            );
+            FramebufferConsole::new(&fb)
+        });
+
+    if let Some(con) = console.as_mut() {
+        con.set_fg(0xc8, 0x4b, 0x24);
+        let _ = writeln!(con, "ferrum-kernel v0.1 (x86_64)");
+        con.set_fg(0xe6, 0xe9, 0xf0);
+        let _ = writeln!(con, "limine: base revision {base_rev}");
+        let _ = writeln!(con, "arch:   gdt/tss/idt ready");
+        let _ = writeln!(con, "pmm:    {} MiB usable", pmm.usable_bytes() / (1024 * 1024));
+        let _ = writeln!(con, "vmm:    pml4 @ {:#x}", vmm.pml4_address().as_u64());
+        let _ = writeln!(con, "heap:   {} KiB ready", initial.total_bytes / 1024);
+        let _ = writeln!(con, "irq:    pic 32..47, pit 100 Hz, ps/2 ready");
+        let _ = writeln!(con);
+        con.set_fg(0xc8, 0x4b, 0x24);
+        let _ = write!(con, "> ");
+        con.set_fg(0xe6, 0xe9, 0xf0);
     }
 
-    halt_loop();
+    let _ = writeln!(serial, "console ready");
+
+    loop {
+        while let Some(ch) = keyboard.poll_char() {
+            match ch {
+                '\n' => {
+                    let _ = writeln!(serial);
+                    if let Some(con) = console.as_mut() {
+                        con.put_char('\n');
+                        con.set_fg(0xc8, 0x4b, 0x24);
+                        let _ = write!(con, "> ");
+                        con.set_fg(0xe6, 0xe9, 0xf0);
+                    }
+                }
+                '\x08' => {
+                    let _ = write!(serial, "\x08 \x08");
+                    if let Some(con) = console.as_mut() {
+                        con.put_char('\x08');
+                    }
+                }
+                _ => {
+                    serial.write_byte(ch as u8);
+                    if let Some(con) = console.as_mut() {
+                        con.put_char(ch);
+                    }
+                }
+            }
+        }
+        halt_once();
+    }
 }
 
 fn pmm_self_test(pmm: &mut BitmapFrameAllocator, serial: &mut Uart16550) {
@@ -228,45 +277,6 @@ fn heap_self_test(serial: &mut Uart16550) {
         "heap self-test ok (box={:#x}, vec_sum={}, str_len={}, peak_used={}, after_used={}, blocks={})",
         boxed_value, vec_sum, text_len, peak_used, after.used_bytes, after.free_blocks,
     );
-}
-
-fn pack_rgb(fb: &Framebuffer<'_>, r: u8, g: u8, b: u8) -> u32 {
-    ((r as u32) << fb.red_mask_shift())
-        | ((g as u32) << fb.green_mask_shift())
-        | ((b as u32) << fb.blue_mask_shift())
-}
-
-fn draw_boot_screen(fb: &Framebuffer<'_>) {
-    if fb.bpp() != 32 {
-        return;
-    }
-
-    let width = fb.width() as usize;
-    let height = fb.height() as usize;
-    let pitch = fb.pitch() as usize;
-    let base = fb.addr();
-    let bg = pack_rgb(fb, 0x12, 0x15, 0x1c);
-    let accent = pack_rgb(fb, 0xc8, 0x4b, 0x24);
-
-    let rect_x0 = width / 4;
-    let rect_x1 = width - rect_x0;
-    let rect_y0 = height / 2 - 24;
-    let rect_y1 = height / 2 + 24;
-
-    for y in 0..height {
-        let row = unsafe { base.add(y * pitch) as *mut u32 };
-        let in_y = y >= rect_y0 && y < rect_y1;
-        for x in 0..width {
-            let color = if in_y && x >= rect_x0 && x < rect_x1 {
-                accent
-            } else {
-                bg
-            };
-            unsafe {
-                row.add(x).write_volatile(color);
-            }
-        }
-    }
 }
 
 #[panic_handler]

@@ -94,8 +94,10 @@ fn exception_name(vector: u64) -> &'static str {
 extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
     if frame.vector >= IRQ_BASE_VECTOR && frame.vector < IRQ_BASE_VECTOR + IRQ_COUNT as u64 {
         let irq = (frame.vector - IRQ_BASE_VECTOR) as u8;
-        if irq == 0 {
-            pit::tick();
+        match irq {
+            0 => pit::tick(),
+            1 => crate::drivers::keyboard::handle_irq(),
+            _ => {}
         }
         pic::send_eoi(irq);
         return;

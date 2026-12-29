@@ -1,3 +1,6 @@
+pub mod font;
+pub mod framebuffer;
+pub mod keyboard;
 pub mod serial;
 
 pub trait SerialDevice {
@@ -5,3 +8,11 @@ pub trait SerialDevice {
     fn write_byte(&mut self, byte: u8);
 }
 
+pub trait DisplayConsole {
+    fn clear(&mut self);
+    fn put_char(&mut self, ch: char);
+}
+
+pub trait InputDevice {
+    fn poll_char(&mut self) -> Option<char>;
+}
