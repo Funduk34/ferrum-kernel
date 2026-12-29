@@ -118,10 +118,14 @@ pub extern "C" fn _start() -> ! {
 
     scheduler_self_test(&mut serial);
 
-    syscall::init();
+    syscall::init(hhdm_offset);
     let ring3_exit = user::run_ring3_self_test(&mut vmm, &mut pmm, hhdm_offset);
     assert_eq!(ring3_exit, 42);
     let _ = writeln!(serial, "ring3 self-test ok (exit_code={ring3_exit})");
+
+    let fault_exit = user::run_ring3_fault_test(&mut vmm, &mut pmm, hhdm_offset);
+    assert_eq!(fault_exit, 142);
+    let _ = writeln!(serial, "ring3 fault containment ok (exit_code={fault_exit})");
 
     let mut console = FRAMEBUFFER_REQUEST
         .get_response()
@@ -149,6 +153,7 @@ pub extern "C" fn _start() -> ! {
         let _ = writeln!(con, "irq:    pic 32..47, pit 100 Hz, ps/2 ready");
         let _ = writeln!(con, "sched:  round-robin ready (task {})", scheduler::current_task().0);
         let _ = writeln!(con, "user:   ring3 syscall ok (exit={ring3_exit})");
+        let _ = writeln!(con, "sec:    irq-lock, uptr-check, fault-iso ({fault_exit})");
         let _ = writeln!(con);
         con.set_fg(0xc8, 0x4b, 0x24);
         let _ = write!(con, "> ");

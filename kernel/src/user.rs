@@ -11,15 +11,17 @@ const USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
 unsafe extern "C" {
     static ferrum_user_prog_start: u8;
     static ferrum_user_prog_end: u8;
+    static ferrum_user_fault_start: u8;
+    static ferrum_user_fault_end: u8;
 }
 
-pub fn run_ring3_self_test(
+fn run_raw_user_program(
+    start: *const u8,
+    end: *const u8,
     vmm: &mut impl PageMapper,
     pmm: &mut impl FrameAllocator,
     hhdm_offset: u64,
 ) -> u64 {
-    let start = &raw const ferrum_user_prog_start;
-    let end = &raw const ferrum_user_prog_end;
     let prog_len = (end as usize) - (start as usize);
     assert!(prog_len > 0 && prog_len <= PAGE_SIZE as usize);
 
@@ -58,6 +60,34 @@ pub fn run_ring3_self_test(
     exit_code
 }
 
+pub fn run_ring3_self_test(
+    vmm: &mut impl PageMapper,
+    pmm: &mut impl FrameAllocator,
+    hhdm_offset: u64,
+) -> u64 {
+    run_raw_user_program(
+        &raw const ferrum_user_prog_start,
+        &raw const ferrum_user_prog_end,
+        vmm,
+        pmm,
+        hhdm_offset,
+    )
+}
+
+pub fn run_ring3_fault_test(
+    vmm: &mut impl PageMapper,
+    pmm: &mut impl FrameAllocator,
+    hhdm_offset: u64,
+) -> u64 {
+    run_raw_user_program(
+        &raw const ferrum_user_fault_start,
+        &raw const ferrum_user_fault_end,
+        vmm,
+        pmm,
+        hhdm_offset,
+    )
+}
+
 global_asm!(
     ".section .rodata",
     ".global ferrum_user_prog_start",
@@ -66,8 +96,16 @@ global_asm!(
     "    lea rdi, [rip + ferrum_user_msg]",
     "    mov esi, 18",
     "    syscall",
+    "    cmp rax, 18",
+    "    jne 1f",
     "    mov eax, 1",
     "    mov rdi, 0xffffffff80000000",
+    "    mov esi, 16",
+    "    syscall",
+    "    cmp rax, -1",
+    "    jne 1f",
+    "    mov eax, 1",
+    "    mov rdi, 0x0000000000500000",
     "    mov esi, 16",
     "    syscall",
     "    cmp rax, -1",
@@ -83,5 +121,14 @@ global_asm!(
     ".ascii \"hello from ring 3\\n\"",
     ".global ferrum_user_prog_end",
     "ferrum_user_prog_end:",
+    ".global ferrum_user_fault_start",
+    "ferrum_user_fault_start:",
+    "    mov rax, 0xffffffff80000000",
+    "    mov rax, qword ptr [rax]",
+    "    mov eax, 60",
+    "    mov edi, 99",
+    "    syscall",
+    ".global ferrum_user_fault_end",
+    "ferrum_user_fault_end:",
     ".text",
 );

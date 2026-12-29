@@ -38,6 +38,66 @@ impl OffsetPageTable {
         self.pml4_phys
     }
 
+    pub fn is_user_range_readable(&self, start: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(len as u64) else {
+            return false;
+        };
+        if end == 0 {
+            return false;
+        }
+        let first_page = start & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let mut page = first_page;
+        loop {
+            if !self.is_user_page_present(VirtAddr::new(page)) {
+                return false;
+            }
+            if page == last_page {
+                break;
+            }
+            page = match page.checked_add(PAGE_SIZE) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+        true
+    }
+
+    fn is_user_page_present(&self, virt: VirtAddr) -> bool {
+        let required = PageFlags::PRESENT.bits() | PageFlags::USER.bits();
+
+        let p4 = self.table_ref(self.pml4_phys);
+        let p4e = p4.0[virt.p4_index()];
+        if (p4e & required) != required {
+            return false;
+        }
+
+        let p3 = self.table_ref(PhysAddr::new(p4e & ADDR_MASK));
+        let p3e = p3.0[virt.p3_index()];
+        if (p3e & required) != required {
+            return false;
+        }
+        if (p3e & HUGE_PAGE_BIT) != 0 {
+            return true;
+        }
+
+        let p2 = self.table_ref(PhysAddr::new(p3e & ADDR_MASK));
+        let p2e = p2.0[virt.p2_index()];
+        if (p2e & required) != required {
+            return false;
+        }
+        if (p2e & HUGE_PAGE_BIT) != 0 {
+            return true;
+        }
+
+        let p1 = self.table_ref(PhysAddr::new(p2e & ADDR_MASK));
+        let p1e = p1.0[virt.p1_index()];
+        (p1e & required) == required
+    }
+
     fn table_ref(&self, phys: PhysAddr) -> &PageTable {
         unsafe { &*((phys.as_u64() + self.hhdm_offset) as *const PageTable) }
     }

@@ -1,7 +1,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
 
-use crate::arch::x86_64::{halt_loop, pic, pit};
+use crate::arch::x86_64::{halt_loop, pic, pit, syscall};
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 
 const EXCEPTION_COUNT: usize = 32;
@@ -103,10 +103,14 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
         return;
     }
 
+    let from_user = (frame.cs & 3) == 3;
+    let label = if from_user { "user fault" } else { "exception" };
+
     let mut serial = Uart16550::new(COM1_PORT);
     let _ = writeln!(
         serial,
-        "exception: {} (vector={}, error={:#x}, rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x})",
+        "{}: {} (vector={}, error={:#x}, rip={:#x}, cs={:#x}, rflags={:#x}, rsp={:#x})",
+        label,
         exception_name(frame.vector),
         frame.vector,
         frame.error_code,
@@ -118,6 +122,10 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
 
     if frame.vector == PAGE_FAULT_VECTOR {
         let _ = writeln!(serial, "cr2={:#x}", read_cr2());
+    }
+
+    if from_user {
+        syscall::abort_user(128 + frame.vector);
     }
 
     if frame.vector == BREAKPOINT_VECTOR {
