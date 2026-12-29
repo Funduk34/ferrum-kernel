@@ -20,6 +20,7 @@ use limine::request::{
 };
 
 use crate::arch::halt_loop;
+use crate::arch::x86_64::{pic, pit};
 use crate::drivers::SerialDevice;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 use crate::memory::heap;
@@ -101,6 +102,14 @@ pub extern "C" fn _start() -> ! {
         initial.free_blocks,
     );
     heap_self_test(&mut serial);
+
+    pic::remap();
+    pit::init(100);
+    pic::unmask(0);
+    arch::enable_interrupts();
+    let _ = writeln!(serial, "interrupts enabled (pic 32..47, pit=100 Hz)");
+    pit::sleep_ticks(10);
+    let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()

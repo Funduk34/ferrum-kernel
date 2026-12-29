@@ -88,6 +88,11 @@ pub fn init() {
             idt.0[vector] = IdtEntry::new(stub, ist);
         }
 
+        let irq_stubs = interrupts::irq_stub_table();
+        for (irq, &stub) in irq_stubs.iter().enumerate() {
+            idt.0[32 + irq] = IdtEntry::new(stub, 0);
+        }
+
         let idtr = DescriptorTablePointer {
             limit: (size_of::<Idt>() - 1) as u16,
             base: idt as *const Idt as u64,

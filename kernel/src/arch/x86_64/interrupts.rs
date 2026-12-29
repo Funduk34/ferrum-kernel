@@ -1,10 +1,12 @@
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
 
-use crate::arch::x86_64::halt_loop;
+use crate::arch::x86_64::{halt_loop, pic, pit};
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 
 const EXCEPTION_COUNT: usize = 32;
+const IRQ_COUNT: usize = 16;
+const IRQ_BASE_VECTOR: u64 = pic::PIC1_OFFSET as u64;
 const BREAKPOINT_VECTOR: u64 = 3;
 const PAGE_FAULT_VECTOR: u64 = 14;
 
@@ -36,10 +38,15 @@ pub struct InterruptFrame {
 
 unsafe extern "C" {
     static ferrum_isr_stub_table: [u64; EXCEPTION_COUNT];
+    static ferrum_irq_stub_table: [u64; IRQ_COUNT];
 }
 
 pub fn exception_stub_table() -> &'static [u64; EXCEPTION_COUNT] {
     unsafe { &ferrum_isr_stub_table }
+}
+
+pub fn irq_stub_table() -> &'static [u64; IRQ_COUNT] {
+    unsafe { &ferrum_irq_stub_table }
 }
 
 fn read_cr2() -> u64 {
@@ -84,7 +91,16 @@ fn exception_name(vector: u64) -> &'static str {
     }
 }
 
-extern "C" fn exception_handler(frame: &InterruptFrame) {
+extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
+    if frame.vector >= IRQ_BASE_VECTOR && frame.vector < IRQ_BASE_VECTOR + IRQ_COUNT as u64 {
+        let irq = (frame.vector - IRQ_BASE_VECTOR) as u8;
+        if irq == 0 {
+            pit::tick();
+        }
+        pic::send_eoi(irq);
+        return;
+    }
+
     let mut serial = Uart16550::new(COM1_PORT);
     let _ = writeln!(
         serial,
@@ -155,6 +171,22 @@ global_asm!(
     "FERRUM_ISR_ERR 29",
     "FERRUM_ISR_ERR 30",
     "FERRUM_ISR_NOERR 31",
+    "FERRUM_ISR_NOERR 32",
+    "FERRUM_ISR_NOERR 33",
+    "FERRUM_ISR_NOERR 34",
+    "FERRUM_ISR_NOERR 35",
+    "FERRUM_ISR_NOERR 36",
+    "FERRUM_ISR_NOERR 37",
+    "FERRUM_ISR_NOERR 38",
+    "FERRUM_ISR_NOERR 39",
+    "FERRUM_ISR_NOERR 40",
+    "FERRUM_ISR_NOERR 41",
+    "FERRUM_ISR_NOERR 42",
+    "FERRUM_ISR_NOERR 43",
+    "FERRUM_ISR_NOERR 44",
+    "FERRUM_ISR_NOERR 45",
+    "FERRUM_ISR_NOERR 46",
+    "FERRUM_ISR_NOERR 47",
     "ferrum_isr_common:",
     "    push rax",
     "    push rbx",
@@ -227,7 +259,24 @@ global_asm!(
     ".quad ferrum_isr_stub_29",
     ".quad ferrum_isr_stub_30",
     ".quad ferrum_isr_stub_31",
+    ".global ferrum_irq_stub_table",
+    "ferrum_irq_stub_table:",
+    ".quad ferrum_isr_stub_32",
+    ".quad ferrum_isr_stub_33",
+    ".quad ferrum_isr_stub_34",
+    ".quad ferrum_isr_stub_35",
+    ".quad ferrum_isr_stub_36",
+    ".quad ferrum_isr_stub_37",
+    ".quad ferrum_isr_stub_38",
+    ".quad ferrum_isr_stub_39",
+    ".quad ferrum_isr_stub_40",
+    ".quad ferrum_isr_stub_41",
+    ".quad ferrum_isr_stub_42",
+    ".quad ferrum_isr_stub_43",
+    ".quad ferrum_isr_stub_44",
+    ".quad ferrum_isr_stub_45",
+    ".quad ferrum_isr_stub_46",
+    ".quad ferrum_isr_stub_47",
     ".text",
-    handler = sym exception_handler,
+    handler = sym interrupt_dispatch,
 );
-
