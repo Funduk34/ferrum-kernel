@@ -1,10 +1,16 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod drivers;
 mod memory;
+mod sync;
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
@@ -16,6 +22,7 @@ use limine::request::{
 use crate::arch::halt_loop;
 use crate::drivers::SerialDevice;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
+use crate::memory::heap;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, PhysFrame, VirtAddr};
@@ -82,6 +89,18 @@ pub extern "C" fn _start() -> ! {
     let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
     let _ = writeln!(serial, "vmm: pml4 @ {:#x}", vmm.pml4_address().as_u64());
     vmm_self_test(&mut vmm, &mut pmm, &mut serial);
+
+    heap::init(&mut vmm, &mut pmm).expect("heap initialization failed");
+    let initial = heap::stats();
+    let _ = writeln!(
+        serial,
+        "heap: start={:#x}, total={} KiB, free={} KiB, blocks={}",
+        heap::HEAP_START,
+        initial.total_bytes / 1024,
+        initial.free_bytes / 1024,
+        initial.free_blocks,
+    );
+    heap_self_test(&mut serial);
 
     if let Some(response) = FRAMEBUFFER_REQUEST.get_response()
         && let Some(fb) = response.framebuffers().next()
@@ -161,6 +180,44 @@ fn vmm_self_test(
         test_virt.as_u64(),
         frame.start_address().as_u64(),
         read_back,
+    );
+}
+
+fn heap_self_test(serial: &mut Uart16550) {
+    let peak_used: usize;
+    let vec_sum: u64;
+    let text_len: usize;
+    let boxed_value: u64;
+
+    {
+        let boxed = Box::new(0xDEAD_BEEF_CAFE_BABEu64);
+        let mut numbers = Vec::new();
+        for i in 0u64..64 {
+            numbers.push(i);
+        }
+        let text = String::from("ferrum heap allocator ok");
+
+        boxed_value = *boxed;
+        vec_sum = numbers.iter().sum();
+        text_len = text.len();
+        assert_eq!(boxed_value, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(vec_sum, 2016);
+        assert_eq!(text, "ferrum heap allocator ok");
+
+        let during = heap::stats();
+        assert!(during.used_bytes > 0);
+        peak_used = during.used_bytes;
+    }
+
+    let after = heap::stats();
+    assert_eq!(after.used_bytes, 0);
+    assert_eq!(after.free_bytes, after.total_bytes);
+    assert_eq!(after.free_blocks, 1);
+
+    let _ = writeln!(
+        serial,
+        "heap self-test ok (box={:#x}, vec_sum={}, str_len={}, peak_used={}, after_used={}, blocks={})",
+        boxed_value, vec_sum, text_len, peak_used, after.used_bytes, after.free_blocks,
     );
 }
 
