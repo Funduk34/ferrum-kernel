@@ -7,6 +7,7 @@ use crate::sync::SpinLock;
 
 const PS2_DATA_PORT: u16 = 0x60;
 const PS2_STATUS_PORT: u16 = 0x64;
+const PS2_ACK: u8 = 0xFA;
 const MAX_WAIT_SPINS: u32 = 100_000;
 
 struct MouseState {
@@ -16,7 +17,8 @@ struct MouseState {
     max_y: i32,
     buttons: u8,
     cycle: u8,
-    packet: [u8; 3],
+    packet_len: u8,
+    packet: [u8; 4],
 }
 
 impl MouseState {
@@ -28,7 +30,8 @@ impl MouseState {
             max_y: 0,
             buttons: 0,
             cycle: 0,
-            packet: [0; 3],
+            packet_len: 3,
+            packet: [0; 4],
         }
     }
 }
@@ -74,7 +77,29 @@ fn write_aux(byte: u8) -> Option<u8> {
     Some(unsafe { inb(PS2_DATA_PORT) })
 }
 
-pub fn init(width: u32, height: u32) -> bool {
+fn write_aux_ack(byte: u8) -> bool {
+    write_aux(byte) == Some(PS2_ACK)
+}
+
+fn set_sample_rate(rate: u8) -> bool {
+    write_aux_ack(0xF3) && write_aux_ack(rate)
+}
+
+fn try_enable_wheel() -> bool {
+    if !set_sample_rate(200) || !set_sample_rate(100) || !set_sample_rate(80) {
+        return false;
+    }
+    if !write_aux_ack(0xF2) {
+        return false;
+    }
+    if !wait_read() {
+        return false;
+    }
+    let id = unsafe { inb(PS2_DATA_PORT) };
+    id == 3 || id == 4
+}
+
+pub fn init(width: u32, height: u32) -> (bool, bool) {
     let mut state = MOUSE.lock();
     state.max_x = width.saturating_sub(1) as i32;
     state.max_y = height.saturating_sub(1) as i32;
@@ -82,44 +107,55 @@ pub fn init(width: u32, height: u32) -> bool {
     state.y = (height / 2) as i32;
     state.buttons = 0;
     state.cycle = 0;
+    state.packet_len = 3;
     drop(state);
 
     if !wait_write() {
-        return false;
+        return (false, false);
     }
     unsafe {
         outb(PS2_STATUS_PORT, 0xA8);
     }
 
     if !wait_write() {
-        return false;
+        return (false, false);
     }
     unsafe {
         outb(PS2_STATUS_PORT, 0x20);
     }
     if !wait_read() {
-        return false;
+        return (false, false);
     }
     let mut config = unsafe { inb(PS2_DATA_PORT) };
     config |= 0x02;
     config &= !0x20;
 
     if !wait_write() {
-        return false;
+        return (false, false);
     }
     unsafe {
         outb(PS2_STATUS_PORT, 0x60);
     }
     if !wait_write() {
-        return false;
+        return (false, false);
     }
     unsafe {
         outb(PS2_DATA_PORT, config);
     }
 
-    let _ = write_aux(0xF6);
-    let _ = write_aux(0xF4);
-    true
+    if !write_aux_ack(0xF6) {
+        return (false, false);
+    }
+
+    let has_wheel = try_enable_wheel();
+    if has_wheel {
+        MOUSE.lock().packet_len = 4;
+    }
+
+    if !write_aux_ack(0xF4) {
+        return (false, false);
+    }
+    (true, has_wheel)
 }
 
 pub fn handle_irq() {
@@ -131,6 +167,7 @@ pub fn handle_irq() {
 
     let mut pending_move: Option<InputEvent> = None;
     let mut pending_buttons: [Option<InputEvent>; 3] = [None; 3];
+    let mut pending_wheel: Option<InputEvent> = None;
 
     {
         let mut state = MOUSE.lock();
@@ -138,8 +175,9 @@ pub fn handle_irq() {
             return;
         }
         let idx = state.cycle as usize;
+        let len = state.packet_len;
         state.packet[idx] = byte;
-        state.cycle = (state.cycle + 1) % 3;
+        state.cycle = (state.cycle + 1) % len;
         if state.cycle != 0 {
             return;
         }
@@ -181,12 +219,26 @@ pub fn handle_irq() {
                 });
             }
         }
+
+        if len == 4 {
+            let delta = state.packet[3] as i8 as i32;
+            if delta != 0 {
+                pending_wheel = Some(InputEvent::PointerWheel {
+                    delta,
+                    x: new_x,
+                    y: new_y,
+                });
+            }
+        }
     }
 
     if let Some(event) = pending_move {
         input::push(event);
     }
     for event in pending_buttons.into_iter().flatten() {
+        input::push(event);
+    }
+    if let Some(event) = pending_wheel {
         input::push(event);
     }
 }

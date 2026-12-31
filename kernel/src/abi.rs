@@ -10,7 +10,9 @@ pub const SYS_TICKS: u64 = 228;
 pub const SYS_FB_INFO: u64 = 256;
 pub const SYS_FB_PRESENT: u64 = 257;
 pub const SYS_POLL_EVENT: u64 = 258;
+pub const SYS_POWEROFF: u64 = 259;
 
+#[allow(dead_code)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -77,6 +79,7 @@ impl Modifiers {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PointerButtons(pub u8);
 
+#[allow(dead_code)]
 impl PointerButtons {
     pub const NONE: Self = Self(0);
     pub const LEFT: Self = Self(1 << 0);
@@ -84,6 +87,7 @@ impl PointerButtons {
     pub const MIDDLE: Self = Self(1 << 2);
 }
 
+#[allow(dead_code)]
 #[repr(C, u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {

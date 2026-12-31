@@ -1,14 +1,16 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::x86_64::msr::{EFER_NXE, IA32_EFER, rdmsr, wrmsr};
+use crate::arch::x86_64::msr::{EFER_NXE, IA32_EFER, IA32_PAT, rdmsr, wrmsr};
 
 const CR0_WP: u64 = 1 << 16;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
+const CPUID_LEAF1_PAT: u32 = 1 << 16;
 const CPUID_LEAF7_SMEP: u32 = 1 << 7;
 const CPUID_LEAF7_SMAP: u32 = 1 << 20;
 const CPUID_EXT_NX: u32 = 1 << 20;
+const PAT_WC: u64 = 0x01;
 
 static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -17,6 +19,7 @@ pub struct ProtectionStatus {
     pub wp: bool,
     pub smep: bool,
     pub smap: bool,
+    pub pat: bool,
 }
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -100,6 +103,19 @@ pub fn init_protections() -> ProtectionStatus {
     }
 
     let (max_leaf, _, _, _) = cpuid(0, 0);
+    let has_pat = if max_leaf >= 1 {
+        let (_, _, _, edx) = cpuid(1, 0);
+        (edx & CPUID_LEAF1_PAT) != 0
+    } else {
+        false
+    };
+    if has_pat {
+        unsafe {
+            let pat = (rdmsr(IA32_PAT) & !(0xFFu64 << 32)) | (PAT_WC << 32);
+            wrmsr(IA32_PAT, pat);
+        }
+    }
+
     let (has_smep, has_smap) = if max_leaf >= 7 {
         let (_, ebx, _, _) = cpuid(7, 0);
         (
@@ -129,6 +145,7 @@ pub fn init_protections() -> ProtectionStatus {
         wp: (read_cr0() & CR0_WP) != 0,
         smep: has_smep && (read_cr4() & CR4_SMEP) != 0,
         smap: has_smap && (read_cr4() & CR4_SMAP) != 0,
+        pat: has_pat,
     }
 }
 

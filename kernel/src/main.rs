@@ -79,8 +79,8 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(serial, "gdt/tss/idt initialized");
     let _ = writeln!(
         serial,
-        "cpu protect: wp={} smep={} smap={}",
-        cpu_sec.wp, cpu_sec.smep, cpu_sec.smap
+        "cpu protect: wp={} smep={} smap={} pat={}",
+        cpu_sec.wp, cpu_sec.smep, cpu_sec.smap, cpu_sec.pat
     );
 
     let hhdm_offset = HHDM_REQUEST.get_response().expect("missing hhdm").offset();
@@ -129,7 +129,7 @@ pub extern "C" fn _start() -> ! {
         .as_ref()
         .map(|fb| (fb.width() as u32, fb.height() as u32))
         .unwrap_or((1280, 800));
-    let mouse_ok = mouse::init(mouse_w, mouse_h);
+    let (mouse_ok, mouse_wheel) = mouse::init(mouse_w, mouse_h);
     pic::remap();
     pit::init(100);
     pic::unmask(0);
@@ -140,7 +140,7 @@ pub extern "C" fn _start() -> ! {
     arch::enable_interrupts();
     let _ = writeln!(
         serial,
-        "interrupts enabled (pic 32..47, pit=100 Hz, ps2 irq1, mouse={mouse_ok})"
+        "interrupts enabled (pic 32..47, pit=100 Hz, ps2 irq1, mouse={mouse_ok}, wheel={mouse_wheel})"
     );
     pit::sleep_ticks(10);
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
@@ -162,6 +162,11 @@ pub extern "C" fn _start() -> ! {
         let blue_shift = fb.blue_mask_shift();
         if red_shift >= 32 || green_shift >= 32 || blue_shift >= 32 {
             return None;
+        }
+        if cpu_sec.pat {
+            let fb_bytes = (fb.height() as usize).saturating_mul(fb.pitch() as usize);
+            let wc_pages = vmm.set_write_combining(fb.addr() as u64, fb_bytes);
+            let _ = writeln!(serial, "framebuffer wc enabled ({wc_pages} entries)");
         }
         Some(FbTarget {
             addr: fb.addr() as usize,
@@ -227,7 +232,7 @@ pub extern "C" fn _start() -> ! {
 
     if let Some(con) = console.as_mut() {
         con.set_fg(0xc8, 0x4b, 0x24);
-        let _ = writeln!(con, "ferrum-kernel v0.1 (x86_64)");
+        let _ = writeln!(con, "ferrum-kernel v0.3 (x86_64)");
         con.set_fg(0xe6, 0xe9, 0xf0);
         let _ = writeln!(con, "limine: base revision {base_rev}");
         let _ = writeln!(con, "arch:   gdt/tss/idt ready");

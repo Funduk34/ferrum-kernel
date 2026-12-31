@@ -29,6 +29,68 @@ impl OffsetPageTable {
         self.pml4_phys
     }
 
+    pub fn set_write_combining(&mut self, start: u64, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let Some(end) = start.checked_add(len as u64) else {
+            return 0;
+        };
+        let mut addr = start & !(PAGE_SIZE - 1);
+        let end_aligned = end.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1)).unwrap_or(end);
+        let mut updated_pages = 0usize;
+
+        while addr < end_aligned {
+            let virt = VirtAddr::new(addr);
+            let p4e = self.read_entry(self.pml4_phys, virt.p4_index());
+            if (p4e & PageFlags::PRESENT.bits()) == 0 {
+                addr = addr.saturating_add(PAGE_SIZE);
+                continue;
+            }
+            let p3_phys = PhysAddr::new(p4e & ADDR_MASK);
+            let p3e = self.read_entry(p3_phys, virt.p3_index());
+            if (p3e & PageFlags::PRESENT.bits()) == 0 {
+                addr = addr.saturating_add(PAGE_SIZE);
+                continue;
+            }
+            if (p3e & HUGE_PAGE_BIT) != 0 {
+                let updated = (p3e & !((1 << 3) | (1 << 4))) | (1 << 12);
+                self.write_entry(p3_phys, virt.p3_index(), updated);
+                invlpg(addr);
+                updated_pages += 1;
+                let step = 1024 * 1024 * 1024;
+                addr = (addr & !(step - 1)).saturating_add(step);
+                continue;
+            }
+            let p2_phys = PhysAddr::new(p3e & ADDR_MASK);
+            let p2e = self.read_entry(p2_phys, virt.p2_index());
+            if (p2e & PageFlags::PRESENT.bits()) == 0 {
+                addr = addr.saturating_add(PAGE_SIZE);
+                continue;
+            }
+            if (p2e & HUGE_PAGE_BIT) != 0 {
+                let updated = (p2e & !((1 << 3) | (1 << 4))) | (1 << 12);
+                self.write_entry(p2_phys, virt.p2_index(), updated);
+                invlpg(addr);
+                updated_pages += 1;
+                let step = 2 * 1024 * 1024;
+                addr = (addr & !(step - 1)).saturating_add(step);
+                continue;
+            }
+            let p1_phys = PhysAddr::new(p2e & ADDR_MASK);
+            let p1e = self.read_entry(p1_phys, virt.p1_index());
+            if (p1e & PageFlags::PRESENT.bits()) != 0 {
+                let updated = (p1e & !((1 << 3) | (1 << 4))) | (1 << 7);
+                self.write_entry(p1_phys, virt.p1_index(), updated);
+                invlpg(addr);
+                updated_pages += 1;
+            }
+            addr = addr.saturating_add(PAGE_SIZE);
+        }
+
+        updated_pages
+    }
+
     fn table_ptr(&self, phys: PhysAddr) -> *mut u64 {
         (phys.as_u64() + self.hhdm_offset) as *mut u64
     }

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
     DamageRect, FbInfo, InputEvent, MAX_WRITE_LEN, PixelFormat, SYS_EXIT, SYS_FB_INFO,
-    SYS_FB_PRESENT, SYS_POLL_EVENT, SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
+    SYS_FB_PRESENT, SYS_POLL_EVENT, SYS_POWEROFF, SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
 };
 use crate::arch;
 use crate::arch::x86_64::cpu;
@@ -14,6 +14,7 @@ use crate::arch::x86_64::msr::{
     IA32_STAR, rdmsr, wrmsr,
 };
 use crate::arch::x86_64::pit;
+use crate::arch::x86_64::port::outw;
 use crate::drivers::SerialDevice;
 use crate::drivers::input;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
@@ -22,7 +23,7 @@ use crate::sync::SpinLock;
 
 const SYSRET_BASE_SELECTOR: u64 = 0x10;
 const USER_RFLAGS_MASK: u64 = 0x0020_0AD7;
-const PRESENT_CHUNK_PIXELS: usize = 64;
+const PRESENT_CHUNK_PIXELS: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct FbTarget {
@@ -94,6 +95,7 @@ extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, _arg4:
         SYS_FB_INFO => sys_fb_info(arg1),
         SYS_FB_PRESENT => sys_fb_present(arg1, arg2, arg3),
         SYS_POLL_EVENT => sys_poll_event(arg1),
+        SYS_POWEROFF => sys_poweroff(),
         _ => u64::MAX,
     }
 }
@@ -126,6 +128,15 @@ fn validate_user_write(ptr: u64, len: usize) -> bool {
     let hhdm_offset = ACTIVE_HHDM_OFFSET.load(Ordering::Acquire);
     let vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
     vmm.is_user_range_writable(ptr, len)
+}
+
+fn sys_poweroff() -> ! {
+    arch::disable_interrupts();
+    unsafe {
+        outw(0x604, 0x2000);
+        outw(0xB004, 0x2000);
+    }
+    arch::halt_loop();
 }
 
 fn sys_yield() -> u64 {
@@ -231,34 +242,52 @@ fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
         return u64::MAX;
     };
 
-    let mut row_src_ptrs_valid = true;
-    for row in 0..rect.height {
-        let Some(src_y) = rect.y.checked_add(row) else {
-            row_src_ptrs_valid = false;
-            break;
-        };
-        let Some(pixel_index) = (src_y as usize)
+    if rect.x == 0 && rect.width as usize == stride_px {
+        let Some(start_off) = (rect.y as usize)
             .checked_mul(stride_px)
-            .and_then(|base| base.checked_add(rect.x as usize))
+            .and_then(|v| v.checked_mul(4))
         else {
-            row_src_ptrs_valid = false;
-            break;
+            return u64::MAX;
         };
-        let Some(byte_offset) = pixel_index.checked_mul(4) else {
-            row_src_ptrs_valid = false;
-            break;
+        let Some(total_bytes) = (rect.height as usize).checked_mul(row_bytes) else {
+            return u64::MAX;
         };
-        let Some(row_ptr) = src_ptr.checked_add(byte_offset as u64) else {
-            row_src_ptrs_valid = false;
-            break;
+        let Some(start_ptr) = src_ptr.checked_add(start_off as u64) else {
+            return u64::MAX;
         };
-        if !validate_user_read(row_ptr, row_bytes) {
-            row_src_ptrs_valid = false;
-            break;
+        if !validate_user_read(start_ptr, total_bytes) {
+            return u64::MAX;
         }
-    }
-    if !row_src_ptrs_valid {
-        return u64::MAX;
+    } else {
+        let mut row_src_ptrs_valid = true;
+        for row in 0..rect.height {
+            let Some(src_y) = rect.y.checked_add(row) else {
+                row_src_ptrs_valid = false;
+                break;
+            };
+            let Some(pixel_index) = (src_y as usize)
+                .checked_mul(stride_px)
+                .and_then(|base| base.checked_add(rect.x as usize))
+            else {
+                row_src_ptrs_valid = false;
+                break;
+            };
+            let Some(byte_offset) = pixel_index.checked_mul(4) else {
+                row_src_ptrs_valid = false;
+                break;
+            };
+            let Some(row_ptr) = src_ptr.checked_add(byte_offset as u64) else {
+                row_src_ptrs_valid = false;
+                break;
+            };
+            if !validate_user_read(row_ptr, row_bytes) {
+                row_src_ptrs_valid = false;
+                break;
+            }
+        }
+        if !row_src_ptrs_valid {
+            return u64::MAX;
+        }
     }
 
     let native_xrgb = target.red_shift == 16 && target.green_shift == 8 && target.blue_shift == 0;
@@ -285,8 +314,21 @@ fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
                 );
                 let dst_ptr = fb_base.add(dst_off) as *mut u32;
                 if native_xrgb {
-                    for (i, &pixel) in chunk[..count].iter().enumerate() {
-                        dst_ptr.add(i).write_volatile(pixel);
+                    let mut i = 0usize;
+                    if (dst_ptr as usize) & 7 != 0 && i < count {
+                        dst_ptr.add(i).write_volatile(chunk[i]);
+                        i += 1;
+                    }
+                    let pairs = (count - i) / 2;
+                    let dst64 = dst_ptr.add(i) as *mut u64;
+                    for p in 0..pairs {
+                        let lo = chunk[i + p * 2] as u64;
+                        let hi = chunk[i + p * 2 + 1] as u64;
+                        dst64.add(p).write_volatile(lo | (hi << 32));
+                    }
+                    let tail = i + pairs * 2;
+                    if tail < count {
+                        dst_ptr.add(tail).write_volatile(chunk[tail]);
                     }
                 } else {
                     for (i, &pixel) in chunk[..count].iter().enumerate() {

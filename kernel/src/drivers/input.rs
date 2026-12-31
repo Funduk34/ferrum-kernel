@@ -21,6 +21,13 @@ impl EventQueue {
     }
 
     fn push(&mut self, event: InputEvent) {
+        if matches!(event, InputEvent::PointerMove { .. }) && self.count > 0 {
+            let last = (self.head + QUEUE_CAPACITY - 1) % QUEUE_CAPACITY;
+            if matches!(self.items[last], InputEvent::PointerMove { .. }) {
+                self.items[last] = event;
+                return;
+            }
+        }
         if self.count == QUEUE_CAPACITY {
             return;
         }
