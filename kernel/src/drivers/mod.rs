@@ -1,6 +1,8 @@
 pub mod font;
 pub mod framebuffer;
+pub mod input;
 pub mod keyboard;
+pub mod mouse;
 pub mod serial;
 
 pub trait SerialDevice {

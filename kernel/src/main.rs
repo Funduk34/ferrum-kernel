@@ -30,7 +30,7 @@ use crate::arch::x86_64::{cpu, halt_once, pic, pit, syscall};
 use crate::drivers::framebuffer::FramebufferConsole;
 use crate::drivers::keyboard::Ps2Keyboard;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
-use crate::drivers::{DisplayConsole, InputDevice, SerialDevice};
+use crate::drivers::{DisplayConsole, InputDevice, SerialDevice, input, mouse};
 use crate::memory::heap;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
@@ -122,20 +122,31 @@ pub extern "C" fn _start() -> ! {
 
     let mut keyboard = Ps2Keyboard::new();
     keyboard.flush();
+    let fb_response = FRAMEBUFFER_REQUEST
+        .get_response()
+        .and_then(|response| response.framebuffers().next());
+    let (mouse_w, mouse_h) = fb_response
+        .as_ref()
+        .map(|fb| (fb.width() as u32, fb.height() as u32))
+        .unwrap_or((1280, 800));
+    let mouse_ok = mouse::init(mouse_w, mouse_h);
     pic::remap();
     pit::init(100);
     pic::unmask(0);
     pic::unmask(1);
+    if mouse_ok {
+        pic::unmask(12);
+    }
     arch::enable_interrupts();
-    let _ = writeln!(serial, "interrupts enabled (pic 32..47, pit=100 Hz, ps2 irq1)");
+    let _ = writeln!(
+        serial,
+        "interrupts enabled (pic 32..47, pit=100 Hz, ps2 irq1, mouse={mouse_ok})"
+    );
     pit::sleep_ticks(10);
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
     scheduler_self_test(&mut vmm, &mut pmm, hhdm_offset, &mut serial);
 
-    let fb_response = FRAMEBUFFER_REQUEST
-        .get_response()
-        .and_then(|response| response.framebuffers().next());
     let fb_target = fb_response.as_ref().and_then(|fb| {
         if fb.bpp() != 32 {
             return None;
@@ -190,6 +201,7 @@ pub extern "C" fn _start() -> ! {
         };
         let _ = writeln!(serial, "module found: {} bytes", module_bytes.len());
         let frames_before_elf = pmm.free_frames();
+        input::clear();
         match elf::run_elf(module_bytes, &vmm, &mut pmm, hhdm_offset) {
             Ok(code) => {
                 let leaked = frames_before_elf.saturating_sub(pmm.free_frames());

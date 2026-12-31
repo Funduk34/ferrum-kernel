@@ -99,6 +99,7 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
         match irq {
             0 => pit::tick(),
             1 => crate::drivers::keyboard::handle_irq(),
+            12 => crate::drivers::mouse::handle_irq(),
             _ => {}
         }
         pic::send_eoi(irq);

@@ -3,8 +3,8 @@ use core::mem::{MaybeUninit, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    DamageRect, FbInfo, MAX_WRITE_LEN, PixelFormat, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT,
-    SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
+    DamageRect, FbInfo, InputEvent, MAX_WRITE_LEN, PixelFormat, SYS_EXIT, SYS_FB_INFO,
+    SYS_FB_PRESENT, SYS_POLL_EVENT, SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
 };
 use crate::arch;
 use crate::arch::x86_64::cpu;
@@ -15,6 +15,7 @@ use crate::arch::x86_64::msr::{
 };
 use crate::arch::x86_64::pit;
 use crate::drivers::SerialDevice;
+use crate::drivers::input;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
 use crate::memory::vmm::OffsetPageTable;
 use crate::sync::SpinLock;
@@ -92,6 +93,7 @@ extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, _arg4:
         SYS_TICKS => pit::ticks(),
         SYS_FB_INFO => sys_fb_info(arg1),
         SYS_FB_PRESENT => sys_fb_present(arg1, arg2, arg3),
+        SYS_POLL_EVENT => sys_poll_event(arg1),
         _ => u64::MAX,
     }
 }
@@ -303,6 +305,22 @@ fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
     }
 
     0
+}
+
+fn sys_poll_event(event_ptr: u64) -> u64 {
+    let size = size_of::<InputEvent>();
+    if !validate_user_write(event_ptr, size) {
+        return u64::MAX;
+    }
+    let Some(event) = input::pop() else {
+        return 0;
+    };
+    let mut raw = [0u8; size_of::<InputEvent>()];
+    unsafe {
+        (raw.as_mut_ptr() as *mut InputEvent).write(event);
+        cpu::copy_to_user_unchecked(event_ptr as *mut u8, raw.as_ptr(), size);
+    }
+    1
 }
 
 global_asm!(
