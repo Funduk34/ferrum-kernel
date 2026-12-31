@@ -119,6 +119,16 @@ impl OffsetPageTable {
     }
 
     pub fn is_user_range_readable(&self, start: u64, len: usize) -> bool {
+        let required = PageFlags::PRESENT.bits() | PageFlags::USER.bits();
+        self.is_user_range_with_flags(start, len, required)
+    }
+
+    pub fn is_user_range_writable(&self, start: u64, len: usize) -> bool {
+        let required = PageFlags::PRESENT.bits() | PageFlags::USER.bits() | PageFlags::WRITABLE.bits();
+        self.is_user_range_with_flags(start, len, required)
+    }
+
+    fn is_user_range_with_flags(&self, start: u64, len: usize, required: u64) -> bool {
         if len == 0 {
             return true;
         }
@@ -132,7 +142,7 @@ impl OffsetPageTable {
         let last_page = (end - 1) & !(PAGE_SIZE - 1);
         let mut page = first_page;
         loop {
-            if !self.is_user_page_present(VirtAddr::new(page)) {
+            if !self.is_page_with_flags(VirtAddr::new(page), required) {
                 return false;
             }
             if page == last_page {
@@ -146,9 +156,7 @@ impl OffsetPageTable {
         true
     }
 
-    fn is_user_page_present(&self, virt: VirtAddr) -> bool {
-        let required = PageFlags::PRESENT.bits() | PageFlags::USER.bits();
-
+    fn is_page_with_flags(&self, virt: VirtAddr, required: u64) -> bool {
         let p4e = self.read_entry(self.pml4_phys, virt.p4_index());
         if (p4e & required) != required {
             return false;

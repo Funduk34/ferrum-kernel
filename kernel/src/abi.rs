@@ -1,0 +1,125 @@
+use core::mem::{align_of, size_of};
+
+pub const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
+pub const MAX_WRITE_LEN: usize = 4096;
+
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_YIELD: u64 = 24;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_TICKS: u64 = 228;
+pub const SYS_FB_INFO: u64 = 256;
+pub const SYS_FB_PRESENT: u64 = 257;
+pub const SYS_POLL_EVENT: u64 = 258;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Xrgb8888 = 0,
+    Bgra8888 = 1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbInfo {
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub format: PixelFormat,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCode {
+    Unknown = 0,
+    Escape = 1,
+    Enter = 2,
+    Backspace = 3,
+    Tab = 4,
+    Space = 5,
+    Left = 6,
+    Right = 7,
+    Up = 8,
+    Down = 9,
+    Home = 10,
+    End = 11,
+    Delete = 12,
+    F1 = 13,
+    F2 = 14,
+    F3 = 15,
+    F4 = 16,
+    Shift = 17,
+    Ctrl = 18,
+    Alt = 19,
+    Char = 20,
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers(pub u8);
+
+impl Modifiers {
+    pub const NONE: Self = Self(0);
+    pub const SHIFT: Self = Self(1 << 0);
+    pub const CTRL: Self = Self(1 << 1);
+    pub const ALT: Self = Self(1 << 2);
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerButtons(pub u8);
+
+impl PointerButtons {
+    pub const NONE: Self = Self(0);
+    pub const LEFT: Self = Self(1 << 0);
+    pub const RIGHT: Self = Self(1 << 1);
+    pub const MIDDLE: Self = Self(1 << 2);
+}
+
+#[repr(C, u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    KeyDown {
+        code: KeyCode,
+        scalar: u32,
+        mods: Modifiers,
+    },
+    KeyUp {
+        code: KeyCode,
+        mods: Modifiers,
+    },
+    PointerMove {
+        x: i32,
+        y: i32,
+    },
+    PointerButton {
+        button: PointerButtons,
+        pressed: bool,
+        x: i32,
+        y: i32,
+    },
+    PointerWheel {
+        delta: i32,
+        x: i32,
+        y: i32,
+    },
+    Tick {
+        ticks: u64,
+    },
+    Quit,
+}
+
+const _: () = assert!(size_of::<FbInfo>() == 16);
+const _: () = assert!(align_of::<FbInfo>() == 4);
+const _: () = assert!(size_of::<DamageRect>() == 16);
+const _: () = assert!(align_of::<DamageRect>() == 4);
+const _: () = assert!(size_of::<InputEvent>() == 24);
+const _: () = assert!(align_of::<InputEvent>() == 8);

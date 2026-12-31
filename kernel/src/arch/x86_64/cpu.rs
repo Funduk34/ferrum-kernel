@@ -162,3 +162,25 @@ pub unsafe fn copy_from_user_unchecked(dst: *mut u8, src: *const u8, len: usize)
         }
     }
 }
+
+#[inline]
+pub unsafe fn copy_to_user_unchecked(dst: *mut u8, src: *const u8, len: usize) {
+    if SMAP_ENABLED.load(Ordering::Acquire) {
+        unsafe {
+            asm!(
+                "stac",
+                "cld",
+                "rep movsb",
+                "clac",
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                inout("rcx") len => _,
+                options(nostack),
+            );
+        }
+    } else {
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+}

@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod abi;
 mod arch;
 mod drivers;
 mod memory;
@@ -20,7 +21,9 @@ use limine::request::{
     FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
 };
 
+use crate::abi::PixelFormat;
 use crate::arch::halt_loop;
+use crate::arch::x86_64::syscall::FbTarget;
 use crate::arch::x86_64::{cpu, halt_once, pic, pit, syscall};
 use crate::drivers::framebuffer::FramebufferConsole;
 use crate::drivers::keyboard::Ps2Keyboard;
@@ -124,7 +127,38 @@ pub extern "C" fn _start() -> ! {
 
     scheduler_self_test(&mut vmm, &mut pmm, hhdm_offset, &mut serial);
 
-    syscall::init(hhdm_offset);
+    let fb_response = FRAMEBUFFER_REQUEST
+        .get_response()
+        .and_then(|response| response.framebuffers().next());
+    let fb_target = fb_response.as_ref().and_then(|fb| {
+        if fb.bpp() != 32 {
+            return None;
+        }
+        let width = u32::try_from(fb.width()).ok()?;
+        let height = u32::try_from(fb.height()).ok()?;
+        let pitch_bytes = u32::try_from(fb.pitch()).ok()?;
+        if width == 0 || height == 0 || pitch_bytes < width.checked_mul(4)? || !pitch_bytes.is_multiple_of(4) {
+            return None;
+        }
+        let red_shift = fb.red_mask_shift();
+        let green_shift = fb.green_mask_shift();
+        let blue_shift = fb.blue_mask_shift();
+        if red_shift >= 32 || green_shift >= 32 || blue_shift >= 32 {
+            return None;
+        }
+        Some(FbTarget {
+            addr: fb.addr() as usize,
+            width,
+            height,
+            pitch_bytes,
+            red_shift,
+            green_shift,
+            blue_shift,
+            format: PixelFormat::Xrgb8888,
+        })
+    });
+
+    syscall::init(hhdm_offset, fb_target);
     let frames_before_user = pmm.free_frames();
     let (ring3_exit, user_pml4_a) = user::run_ring3_self_test(&vmm, &mut pmm, hhdm_offset);
     assert_eq!(ring3_exit, 42);
@@ -142,19 +176,16 @@ pub extern "C" fn _start() -> ! {
         "ring3 fault containment ok (exit_code={fault_exit}, pml4={user_pml4_b:#x}, leaked_frames=0)"
     );
 
-    let mut console = FRAMEBUFFER_REQUEST
-        .get_response()
-        .and_then(|response| response.framebuffers().next())
-        .and_then(|fb| {
-            let _ = writeln!(
-                serial,
-                "framebuffer: {}x{} {}bpp",
-                fb.width(),
-                fb.height(),
-                fb.bpp()
-            );
-            FramebufferConsole::new(&fb)
-        });
+    let mut console = fb_response.and_then(|fb| {
+        let _ = writeln!(
+            serial,
+            "framebuffer: {}x{} {}bpp",
+            fb.width(),
+            fb.height(),
+            fb.bpp()
+        );
+        FramebufferConsole::new(&fb)
+    });
 
     if let Some(con) = console.as_mut() {
         con.set_fg(0xc8, 0x4b, 0x24);
