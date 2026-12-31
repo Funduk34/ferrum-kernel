@@ -11,6 +11,7 @@ mod memory;
 mod scheduler;
 mod sync;
 mod user;
+mod vfs;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -146,6 +147,7 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(serial, "pit self-test ok (ticks={})", pit::ticks());
 
     scheduler_self_test(&mut vmm, &mut pmm, hhdm_offset, &mut serial);
+    vfs_self_test(&mut serial);
 
     let fb_target = fb_response.as_ref().and_then(|fb| {
         if fb.bpp() != 32 {
@@ -205,16 +207,37 @@ pub extern "C" fn _start() -> ! {
             core::slice::from_raw_parts(module.addr(), module.size() as usize)
         };
         let _ = writeln!(serial, "module found: {} bytes", module_bytes.len());
-        let frames_before_elf = pmm.free_frames();
-        input::clear();
-        match elf::run_elf(module_bytes, &vmm, &mut pmm, hhdm_offset) {
-            Ok(code) => {
-                let leaked = frames_before_elf.saturating_sub(pmm.free_frames());
-                let _ = writeln!(serial, "elf module exited (code={code}, leaked_frames={leaked})");
-                halt_loop();
+        let elf_bytes = if vfs::tar::is_tar_archive(module_bytes) {
+            match vfs::mount_initrd(module_bytes) {
+                Ok(count) => {
+                    let _ = writeln!(serial, "initrd mounted ({count} entries)");
+                    vfs::lookup("desktop")
+                        .or_else(|| vfs::lookup("boot/desktop"))
+                        .map(|entry| entry.data)
+                }
+                Err(err) => {
+                    let _ = writeln!(serial, "initrd error: {err:?}");
+                    None
+                }
             }
-            Err(err) => {
-                let _ = writeln!(serial, "elf module error: {err:?}");
+        } else {
+            Some(module_bytes)
+        };
+        if let Some(target_elf) = elf_bytes {
+            let frames_before_elf = pmm.free_frames();
+            input::clear();
+            match elf::run_elf(target_elf, &vmm, &mut pmm, hhdm_offset) {
+                Ok(code) => {
+                    let leaked = frames_before_elf.saturating_sub(pmm.free_frames());
+                    let _ = writeln!(
+                        serial,
+                        "elf module exited (code={code}, leaked_frames={leaked})"
+                    );
+                    halt_loop();
+                }
+                Err(err) => {
+                    let _ = writeln!(serial, "elf module error: {err:?}");
+                }
             }
         }
     }
@@ -441,6 +464,78 @@ fn scheduler_self_test(
         "scheduler self-test ok (current={})",
         scheduler::current_task().0
     );
+}
+
+fn vfs_self_test(serial: &mut Uart16550) {
+    use crate::vfs::Vfs;
+    const NAME: &[u8] = b"hello.txt";
+    const CONTENT: &[u8] = b"ferrum vfs ok";
+    const ARCHIVE: [u8; 1536] = {
+        let mut buf = [0u8; 1536];
+        let mut i = 0;
+        while i < NAME.len() {
+            buf[i] = NAME[i];
+            i += 1;
+        }
+        buf[100] = b'0';
+        buf[101] = b'6';
+        buf[102] = b'4';
+        buf[103] = b'4';
+        buf[124] = b'0';
+        buf[125] = b'1';
+        buf[126] = b'5';
+        buf[156] = b'0';
+        buf[257] = b'u';
+        buf[258] = b's';
+        buf[259] = b't';
+        buf[260] = b'a';
+        buf[261] = b'r';
+        let mut csum = 0usize;
+        let mut j = 0;
+        while j < 512 {
+            csum += if j >= 148 && j < 156 {
+                b' ' as usize
+            } else {
+                buf[j] as usize
+            };
+            j += 1;
+        }
+        let mut p = 148;
+        while p < 154 {
+            buf[p] = b'0';
+            p += 1;
+        }
+        let mut pos = 153;
+        let mut tmp = csum;
+        loop {
+            buf[pos] = b'0' + (tmp % 8) as u8;
+            tmp /= 8;
+            if tmp == 0 || pos == 148 {
+                break;
+            }
+            pos -= 1;
+        }
+        buf[154] = 0;
+        buf[155] = b' ';
+        let mut k = 0;
+        while k < CONTENT.len() {
+            buf[512 + k] = CONTENT[k];
+            k += 1;
+        }
+        buf
+    };
+
+    assert!(vfs::tar::is_tar_archive(&ARCHIVE));
+    let fs = vfs::tar::TarVfs::parse(&ARCHIVE).expect("tar parse failed");
+    let entry = fs.lookup("hello.txt").expect("tar lookup failed");
+    let mut out = [0u8; 32];
+    let got = fs.read_at(&entry, 0, &mut out);
+    assert_eq!(&out[..got], CONTENT);
+    let mut dir_entries = Vec::new();
+    fs.list_dir("/", &mut dir_entries);
+    assert_eq!(dir_entries.len(), 1);
+    assert_eq!(dir_entries[0].name, "hello.txt");
+    let _ = writeln!(serial, "vfs self-test ok (ustar entries={}, bytes={got})", dir_entries.len());
 }
 
 #[panic_handler]
