@@ -6,6 +6,7 @@ extern crate alloc;
 mod abi;
 mod arch;
 mod drivers;
+mod elf;
 mod memory;
 mod scheduler;
 mod sync;
@@ -18,7 +19,8 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use limine::BaseRevision;
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker,
+    RequestsStartMarker,
 };
 
 use crate::abi::PixelFormat;
@@ -53,6 +55,10 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -175,6 +181,26 @@ pub extern "C" fn _start() -> ! {
         serial,
         "ring3 fault containment ok (exit_code={fault_exit}, pml4={user_pml4_b:#x}, leaked_frames=0)"
     );
+
+    if let Some(module_response) = MODULE_REQUEST.get_response()
+        && let Some(module) = module_response.modules().first()
+    {
+        let module_bytes = unsafe {
+            core::slice::from_raw_parts(module.addr(), module.size() as usize)
+        };
+        let _ = writeln!(serial, "module found: {} bytes", module_bytes.len());
+        let frames_before_elf = pmm.free_frames();
+        match elf::run_elf(module_bytes, &vmm, &mut pmm, hhdm_offset) {
+            Ok(code) => {
+                let leaked = frames_before_elf.saturating_sub(pmm.free_frames());
+                let _ = writeln!(serial, "elf module exited (code={code}, leaked_frames={leaked})");
+                halt_loop();
+            }
+            Err(err) => {
+                let _ = writeln!(serial, "elf module error: {err:?}");
+            }
+        }
+    }
 
     let mut console = fb_response.and_then(|fb| {
         let _ = writeln!(

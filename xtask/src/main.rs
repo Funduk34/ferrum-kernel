@@ -10,11 +10,12 @@ const OVMF_DEFAULT_PATH: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.f
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let module_path = parse_module_arg(&args);
     let result = match args.first().map(String::as_str) {
-        Some("build") => build_esp(),
-        Some("run") => run_qemu(),
+        Some("build") => build_esp(module_path.as_deref()),
+        Some("run") => run_qemu(module_path.as_deref()),
         _ => {
-            eprintln!("usage: cargo xtask <build|run>");
+            eprintln!("usage: cargo xtask <build|run> [--module <path>]");
             Ok(())
         }
     };
@@ -26,6 +27,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn parse_module_arg(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--module" {
+            return iter.next().map(PathBuf::from);
+        }
+    }
+    None
 }
 
 fn workspace_root() -> PathBuf {
@@ -78,7 +89,7 @@ fn build_kernel(root: &Path) -> Result<PathBuf, String> {
         .join("kernel"))
 }
 
-fn build_esp() -> Result<(), String> {
+fn build_esp(module_path: Option<&Path>) -> Result<(), String> {
     let root = workspace_root();
     let kernel_path = build_kernel(&root)?;
     let limine_efi = ensure_limine_efi(&root)?;
@@ -90,8 +101,17 @@ fn build_esp() -> Result<(), String> {
     fs::create_dir_all(&boot_dir).map_err(|e| e.to_string())?;
 
     fs::copy(&limine_efi, efi_boot_dir.join("BOOTX64.EFI")).map_err(|e| e.to_string())?;
-    fs::copy(root.join("limine.conf"), esp_dir.join("limine.conf")).map_err(|e| e.to_string())?;
     fs::copy(&kernel_path, boot_dir.join("kernel")).map_err(|e| e.to_string())?;
+
+    let desktop_dst = boot_dir.join("desktop");
+    if let Some(module) = module_path {
+        fs::copy(module, &desktop_dst).map_err(|e| e.to_string())?;
+        let conf = "timeout: 0\n\n/Ferrum\n    protocol: limine\n    path: boot():/boot/kernel\n    module_path: boot():/boot/desktop\n";
+        fs::write(esp_dir.join("limine.conf"), conf).map_err(|e| e.to_string())?;
+    } else {
+        let _ = fs::remove_file(&desktop_dst);
+        fs::copy(root.join("limine.conf"), esp_dir.join("limine.conf")).map_err(|e| e.to_string())?;
+    }
 
     Ok(())
 }
@@ -105,8 +125,8 @@ fn find_qemu() -> PathBuf {
     }
 }
 
-fn run_qemu() -> Result<(), String> {
-    build_esp()?;
+fn run_qemu(module_path: Option<&Path>) -> Result<(), String> {
+    build_esp(module_path)?;
     let root = workspace_root();
     let ovmf = PathBuf::from(OVMF_DEFAULT_PATH);
     if !ovmf.exists() {
