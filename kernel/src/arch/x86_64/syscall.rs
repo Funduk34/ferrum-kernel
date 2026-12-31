@@ -1,10 +1,13 @@
+use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::mem::{MaybeUninit, size_of};
+use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    DamageRect, FbInfo, InputEvent, MAX_WRITE_LEN, PixelFormat, SYS_EXIT, SYS_FB_INFO,
-    SYS_FB_PRESENT, SYS_POLL_EVENT, SYS_POWEROFF, SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
+    DamageRect, FbInfo, InputEvent, MAX_WRITE_LEN, PROT_EXEC, PROT_READ, PROT_WRITE, PixelFormat,
+    SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_MMAP, SYS_MUNMAP, SYS_POLL_EVENT, SYS_POWEROFF,
+    SYS_TICKS, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
 };
 use crate::arch;
 use crate::arch::x86_64::cpu;
@@ -18,12 +21,38 @@ use crate::arch::x86_64::port::outw;
 use crate::drivers::SerialDevice;
 use crate::drivers::input;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
+use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
+use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
 use crate::sync::SpinLock;
 
 const SYSRET_BASE_SELECTOR: u64 = 0x10;
 const USER_RFLAGS_MASK: u64 = 0x0020_0AD7;
 const PRESENT_CHUNK_PIXELS: usize = 1024;
+const USER_MMAP_BASE: u64 = 0x0000_2000_0000_0000;
+const USER_MMAP_LIMIT: u64 = 0x0000_6000_0000_0000;
+const MAX_MMAP_BYTES: u64 = 64 * 1024 * 1024;
+const VALID_PROT_MASK: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+struct MmapState {
+    next_va: u64,
+    pages: Vec<u64>,
+    pmm: *mut BitmapFrameAllocator,
+}
+
+unsafe impl Send for MmapState {}
+
+impl MmapState {
+    const fn new() -> Self {
+        Self {
+            next_va: USER_MMAP_BASE,
+            pages: Vec::new(),
+            pmm: ptr::null_mut(),
+        }
+    }
+}
+
+static USER_MMAP: SpinLock<MmapState> = SpinLock::new(MmapState::new());
 
 #[derive(Clone, Copy)]
 pub struct FbTarget {
@@ -75,6 +104,33 @@ pub fn init(hhdm_offset: u64, fb_target: Option<FbTarget>) {
     }
 }
 
+pub fn begin_user_mmap(pmm: &mut BitmapFrameAllocator) {
+    let mut state = USER_MMAP.lock();
+    state.next_va = USER_MMAP_BASE;
+    state.pages.clear();
+    state.pmm = pmm as *mut BitmapFrameAllocator;
+}
+
+pub fn end_user_mmap(user_vmm: &mut OffsetPageTable) {
+    let (pages, pmm_ptr) = {
+        let mut state = USER_MMAP.lock();
+        let pages = core::mem::take(&mut state.pages);
+        let pmm_ptr = state.pmm;
+        state.pmm = ptr::null_mut();
+        state.next_va = USER_MMAP_BASE;
+        (pages, pmm_ptr)
+    };
+    if pmm_ptr.is_null() {
+        return;
+    }
+    let pmm = unsafe { &mut *pmm_ptr };
+    for addr in pages {
+        if let Ok(frame) = user_vmm.unmap_page(VirtAddr::new(addr)) {
+            pmm.dealloc_frame(frame);
+        }
+    }
+}
+
 pub unsafe fn run_user(entry: u64, user_rsp: u64) -> u64 {
     let was_enabled = arch::interrupts_enabled();
     let code = unsafe { ferrum_enter_user(entry, user_rsp) };
@@ -89,6 +145,8 @@ pub fn abort_user(code: u64) -> ! {
 extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, _arg4: u64) -> u64 {
     match num {
         SYS_WRITE => sys_write(arg1, arg2),
+        SYS_MMAP => sys_mmap(arg1, arg2, arg3),
+        SYS_MUNMAP => sys_munmap(arg1, arg2),
         SYS_YIELD => sys_yield(),
         SYS_EXIT => abort_user(arg1),
         SYS_TICKS => pit::ticks(),
@@ -98,6 +156,124 @@ extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, _arg4:
         SYS_POWEROFF => sys_poweroff(),
         _ => u64::MAX,
     }
+}
+
+fn sys_mmap(addr_hint: u64, len: u64, prot: u64) -> u64 {
+    if len == 0 || len > MAX_MMAP_BYTES {
+        return u64::MAX;
+    }
+    if (prot & !VALID_PROT_MASK) != 0 {
+        return u64::MAX;
+    }
+    if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+        return u64::MAX;
+    }
+    if addr_hint != 0 {
+        return u64::MAX;
+    }
+
+    let Some(aligned_len) = len.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1)) else {
+        return u64::MAX;
+    };
+    let page_count = aligned_len / PAGE_SIZE;
+
+    let mut flags = PageFlags::PRESENT | PageFlags::USER;
+    if (prot & PROT_WRITE) != 0 {
+        flags = flags | PageFlags::WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        flags = flags | PageFlags::NO_EXECUTE;
+    }
+
+    let hhdm_offset = ACTIVE_HHDM_OFFSET.load(Ordering::Acquire);
+    let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
+
+    let mut state = USER_MMAP.lock();
+    if state.pmm.is_null() {
+        return u64::MAX;
+    }
+    let start_va = state.next_va;
+    let Some(end_va) = start_va.checked_add(aligned_len) else {
+        return u64::MAX;
+    };
+    if end_va > USER_MMAP_LIMIT {
+        return u64::MAX;
+    }
+
+    let pmm = unsafe { &mut *state.pmm };
+    let mut mapped_count = 0u64;
+
+    for i in 0..page_count {
+        let va = start_va + i * PAGE_SIZE;
+        let Some(frame) = pmm.alloc_frame() else {
+            for j in 0..mapped_count {
+                let rollback_va = start_va + j * PAGE_SIZE;
+                if let Ok(f) = vmm.unmap_page(VirtAddr::new(rollback_va)) {
+                    pmm.dealloc_frame(f);
+                }
+                let _ = state.pages.pop();
+            }
+            return u64::MAX;
+        };
+        unsafe {
+            let dst = (frame.start_address().as_u64() + hhdm_offset) as *mut u8;
+            ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        if vmm.map_page(VirtAddr::new(va), frame, flags, pmm).is_err() {
+            pmm.dealloc_frame(frame);
+            for j in 0..mapped_count {
+                let rollback_va = start_va + j * PAGE_SIZE;
+                if let Ok(f) = vmm.unmap_page(VirtAddr::new(rollback_va)) {
+                    pmm.dealloc_frame(f);
+                }
+                let _ = state.pages.pop();
+            }
+            return u64::MAX;
+        }
+        state.pages.push(va);
+        mapped_count += 1;
+    }
+
+    state.next_va = end_va;
+    start_va
+}
+
+fn sys_munmap(addr: u64, len: u64) -> u64 {
+    if len == 0 || (addr & (PAGE_SIZE - 1)) != 0 {
+        return u64::MAX;
+    }
+    let Some(aligned_len) = len.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1)) else {
+        return u64::MAX;
+    };
+    let Some(end) = addr.checked_add(aligned_len) else {
+        return u64::MAX;
+    };
+    if addr < USER_MMAP_BASE || end > USER_MMAP_LIMIT {
+        return u64::MAX;
+    }
+
+    let hhdm_offset = ACTIVE_HHDM_OFFSET.load(Ordering::Acquire);
+    let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
+    let mut state = USER_MMAP.lock();
+    if state.pmm.is_null() {
+        return u64::MAX;
+    }
+    let pmm = unsafe { &mut *state.pmm };
+
+    let mut idx = 0usize;
+    while idx < state.pages.len() {
+        let va = state.pages[idx];
+        if va >= addr && va < end {
+            if let Ok(frame) = vmm.unmap_page(VirtAddr::new(va)) {
+                pmm.dealloc_frame(frame);
+            }
+            state.pages.swap_remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+
+    0
 }
 
 fn validate_user_read(ptr: u64, len: usize) -> bool {

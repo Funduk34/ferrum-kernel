@@ -3,6 +3,7 @@ use core::ptr;
 
 use crate::abi::USER_ADDR_LIMIT;
 use crate::arch::x86_64::syscall;
+use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
 
@@ -97,7 +98,7 @@ fn cleanup_user_space(
 pub fn run_elf(
     data: &[u8],
     kernel_vmm: &OffsetPageTable,
-    pmm: &mut impl FrameAllocator,
+    pmm: &mut BitmapFrameAllocator,
     hhdm_offset: u64,
 ) -> Result<u64, ElfError> {
     if data.len() < ELF_HEADER_SIZE {
@@ -272,7 +273,9 @@ pub fn run_elf(
     unsafe {
         user_vmm.switch_to();
     }
+    syscall::begin_user_mmap(pmm);
     let exit_code = unsafe { syscall::run_user(e_entry, ELF_STACK_TOP) };
+    syscall::end_user_mmap(&mut user_vmm);
     unsafe {
         kernel_vmm.switch_to();
     }

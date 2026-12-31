@@ -4,6 +4,8 @@ pub const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 pub const MAX_WRITE_LEN: usize = 4096;
 
 pub const SYS_WRITE: u64 = 1;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_YIELD: u64 = 24;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_TICKS: u64 = 228;
@@ -11,6 +13,10 @@ pub const SYS_FB_INFO: u64 = 256;
 pub const SYS_FB_PRESENT: u64 = 257;
 pub const SYS_POLL_EVENT: u64 = 258;
 pub const SYS_POWEROFF: u64 = 259;
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
 
 #[allow(dead_code)]
 #[repr(u32)]

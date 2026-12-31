@@ -3,6 +3,7 @@ use core::ptr;
 use core::slice;
 
 use crate::arch::x86_64::syscall;
+use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
 
@@ -20,7 +21,7 @@ fn run_raw_user_program(
     start: *const u8,
     end: *const u8,
     kernel_vmm: &OffsetPageTable,
-    pmm: &mut impl FrameAllocator,
+    pmm: &mut BitmapFrameAllocator,
     hhdm_offset: u64,
 ) -> (u64, u64) {
     let prog_len = (end as usize) - (start as usize);
@@ -63,7 +64,9 @@ fn run_raw_user_program(
     unsafe {
         user_vmm.switch_to();
     }
+    syscall::begin_user_mmap(pmm);
     let exit_code = unsafe { syscall::run_user(USER_CODE_BASE, USER_STACK_BASE + PAGE_SIZE) };
+    syscall::end_user_mmap(&mut user_vmm);
     unsafe {
         kernel_vmm.switch_to();
     }
@@ -85,7 +88,7 @@ fn run_raw_user_program(
 
 pub fn run_ring3_self_test(
     kernel_vmm: &OffsetPageTable,
-    pmm: &mut impl FrameAllocator,
+    pmm: &mut BitmapFrameAllocator,
     hhdm_offset: u64,
 ) -> (u64, u64) {
     run_raw_user_program(
@@ -99,7 +102,7 @@ pub fn run_ring3_self_test(
 
 pub fn run_ring3_fault_test(
     kernel_vmm: &OffsetPageTable,
-    pmm: &mut impl FrameAllocator,
+    pmm: &mut BitmapFrameAllocator,
     hhdm_offset: u64,
 ) -> (u64, u64) {
     run_raw_user_program(
@@ -150,6 +153,38 @@ global_asm!(
     "    cmp rax, -1",
     "    jne 1f",
     "    mov eax, 24",
+    "    syscall",
+    "    test rax, rax",
+    "    jnz 1f",
+    "    mov eax, 9",
+    "    xor edi, edi",
+    "    mov esi, 8192",
+    "    mov edx, 3",
+    "    syscall",
+    "    cmp rax, -1",
+    "    je 1f",
+    "    mov r12, rax",
+    "    cmp qword ptr [r12], 0",
+    "    jne 1f",
+    "    cmp qword ptr [r12 + 4096], 0",
+    "    jne 1f",
+    "    mov r13, 0x123456789abcdef0",
+    "    mov qword ptr [r12], r13",
+    "    mov qword ptr [r12 + 4096], r13",
+    "    cmp qword ptr [r12], r13",
+    "    jne 1f",
+    "    cmp qword ptr [r12 + 4096], r13",
+    "    jne 1f",
+    "    mov eax, 9",
+    "    xor edi, edi",
+    "    mov esi, 4096",
+    "    mov edx, 6",
+    "    syscall",
+    "    cmp rax, -1",
+    "    jne 1f",
+    "    mov eax, 11",
+    "    mov rdi, r12",
+    "    mov esi, 8192",
     "    syscall",
     "    test rax, rax",
     "    jnz 1f",
