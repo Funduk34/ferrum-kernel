@@ -4,11 +4,12 @@ use core::mem::{MaybeUninit, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    DamageRect, FbInfo, FsDirEntry, InputEvent, MAX_WRITE_LEN, PROT_EXEC, PROT_READ, PROT_WRITE,
-    PixelFormat, ProcInfo, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_GETPID, SYS_KILL,
-    SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ, SYS_READDIR,
-    SYS_SPAWN, SYS_TICKS, SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
-    WallClock,
+    DamageRect, FbInfo, FsDirEntry, InputEvent, IpcMsg, MAX_WRITE_LEN, PROT_EXEC, PROT_READ,
+    PROT_WRITE, PixelFormat, ProcInfo, SYS_CLOSE, SYS_CREATE, SYS_EXIT, SYS_FB_INFO,
+    SYS_FB_PRESENT, SYS_FB_PRESENT_BATCH, SYS_FWRITE, SYS_GETPID, SYS_IPC_RECV, SYS_IPC_SEND,
+    SYS_KILL, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ,
+    SYS_READDIR, SYS_SHM_CREATE, SYS_SHM_MAP, SYS_SHM_UNLINK, SYS_SHM_UNMAP, SYS_SPAWN, SYS_TICKS,
+    SYS_UNLINK, SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT, WallClock,
 };
 use crate::arch;
 use crate::arch::x86_64::cpu;
@@ -31,6 +32,7 @@ use crate::vfs::{self, FileKind};
 
 const MAX_PATH_LEN: usize = 256;
 const MAX_READ_LEN: usize = 65536;
+const MAX_BATCH_RECTS: usize = 64;
 const SYSRET_BASE_SELECTOR: u64 = 0x10;
 const USER_RFLAGS_MASK: u64 = 0x0020_0AD7;
 const PRESENT_CHUNK_PIXELS: usize = 1024;
@@ -100,14 +102,24 @@ extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         SYS_EXIT => abort_user(arg1),
         SYS_WAIT => sys_wait(arg1),
         SYS_KILL => sys_kill(arg1),
+        SYS_CREATE => sys_create(arg1, arg2),
+        SYS_UNLINK => sys_unlink(arg1, arg2),
         SYS_TICKS => pit::ticks(),
         SYS_FB_INFO => sys_fb_info(arg1),
         SYS_FB_PRESENT => sys_fb_present(arg1, arg2, arg3),
+        SYS_FB_PRESENT_BATCH => sys_fb_present_batch(arg1, arg2, arg3, arg4),
         SYS_POLL_EVENT => sys_poll_event(arg1),
         SYS_POWEROFF => sys_poweroff(),
         SYS_READDIR => sys_readdir(arg1, arg2, arg3, arg4),
         SYS_PS => sys_ps(arg1, arg2),
         SYS_WALLCLOCK => sys_wallclock(arg1),
+        SYS_SHM_CREATE => sys_shm_create(arg1),
+        SYS_SHM_MAP => sys_shm_map(arg1, arg2),
+        SYS_SHM_UNMAP => sys_shm_unmap(arg1),
+        SYS_SHM_UNLINK => sys_shm_unlink(arg1),
+        SYS_IPC_SEND => sys_ipc_send(arg1, arg2),
+        SYS_IPC_RECV => sys_ipc_recv(arg1),
+        SYS_FWRITE => sys_fwrite(arg1, arg2, arg3),
         _ => u64::MAX,
     };
     process::check_killed_from_user();
@@ -189,18 +201,148 @@ fn sys_wallclock(time_ptr: u64) -> u64 {
     0
 }
 
+fn sys_shm_create(len: u64) -> u64 {
+    process::shm_create(len).unwrap_or(u64::MAX)
+}
+
+fn sys_shm_map(shm_id: u64, prot: u64) -> u64 {
+    if (prot & !(PROT_READ | PROT_WRITE)) != 0 {
+        return u64::MAX;
+    }
+    process::shm_map(shm_id, prot).unwrap_or(u64::MAX)
+}
+
+fn sys_shm_unmap(va: u64) -> u64 {
+    if (va & (PAGE_SIZE - 1)) != 0 {
+        return u64::MAX;
+    }
+    if process::shm_unmap(va) { 0 } else { u64::MAX }
+}
+
+fn sys_shm_unlink(shm_id: u64) -> u64 {
+    if process::shm_unlink(shm_id) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_ipc_send(dst_pid: u64, msg_ptr: u64) -> u64 {
+    let size = size_of::<IpcMsg>();
+    if !validate_user_read(msg_ptr, size) {
+        return u64::MAX;
+    }
+    let mut msg_buf = MaybeUninit::<IpcMsg>::uninit();
+    unsafe {
+        cpu::copy_from_user_unchecked(msg_buf.as_mut_ptr() as *mut u8, msg_ptr as *const u8, size);
+    }
+    let msg = unsafe { msg_buf.assume_init() };
+    if process::ipc_send(dst_pid, msg) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_ipc_recv(msg_ptr: u64) -> u64 {
+    let size = size_of::<IpcMsg>();
+    if !validate_user_write(msg_ptr, size) {
+        return u64::MAX;
+    }
+    let Some(msg) = process::ipc_recv() else {
+        return 0;
+    };
+    let mut raw = [0u8; size_of::<IpcMsg>()];
+    unsafe {
+        (raw.as_mut_ptr() as *mut IpcMsg).write(msg);
+        cpu::copy_to_user_unchecked(msg_ptr as *mut u8, raw.as_ptr(), size);
+    }
+    1
+}
+
+fn sys_create(path_ptr: u64, path_len: u64) -> u64 {
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let Some(path) = read_user_path(path_ptr, path_len, &mut path_buf) else {
+        return u64::MAX;
+    };
+    let Ok(handle) = vfs::create_file(path) else {
+        return u64::MAX;
+    };
+    process::open_fd(handle).unwrap_or(u64::MAX)
+}
+
+fn sys_unlink(path_ptr: u64, path_len: u64) -> u64 {
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let Some(path) = read_user_path(path_ptr, path_len, &mut path_buf) else {
+        return u64::MAX;
+    };
+    match vfs::unlink_path(path) {
+        Ok(()) => 0,
+        Err(_) => u64::MAX,
+    }
+}
+
 fn sys_open(path_ptr: u64, path_len: u64) -> u64 {
     let mut path_buf = [0u8; MAX_PATH_LEN];
     let Some(path) = read_user_path(path_ptr, path_len, &mut path_buf) else {
         return u64::MAX;
     };
-    let Some(entry) = vfs::lookup(path) else {
+    let Some(handle) = vfs::open_path(path) else {
         return u64::MAX;
     };
-    if entry.kind != FileKind::File {
+    process::open_fd(handle).unwrap_or(u64::MAX)
+}
+
+fn sys_fwrite(fd: u64, buf_ptr: u64, len: u64) -> u64 {
+    let len = len as usize;
+    if len == 0 {
+        return 0;
+    }
+    if len > MAX_READ_LEN || !validate_user_read(buf_ptr, len) {
         return u64::MAX;
     }
-    process::open_fd(entry).unwrap_or(u64::MAX)
+    let fd_usize = fd as usize;
+    if fd_usize < FD_BASE {
+        return u64::MAX;
+    }
+    let slot = fd_usize - FD_BASE;
+    if slot >= MAX_FDS {
+        return u64::MAX;
+    }
+
+    let Some(file) = process::get_fd(slot) else {
+        return u64::MAX;
+    };
+
+    let mut current_handle = file.handle;
+    let mut chunk = [0u8; 512];
+    let mut written = 0usize;
+    while written < len {
+        let want = (len - written).min(chunk.len());
+        unsafe {
+            cpu::copy_from_user_unchecked(
+                chunk.as_mut_ptr(),
+                (buf_ptr + written as u64) as *const u8,
+                want,
+            );
+        }
+        match vfs::write_handle(current_handle, file.offset + written, &chunk[..want]) {
+            Ok((new_handle, n)) => {
+                current_handle = new_handle;
+                written += n;
+            }
+            Err(_) => {
+                if written == 0 {
+                    return u64::MAX;
+                }
+                break;
+            }
+        }
+    }
+
+    process::update_fd_handle(slot, current_handle);
+    process::advance_fd(slot, written);
+    written as u64
 }
 
 fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
@@ -228,7 +370,7 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
     let mut copied = 0usize;
     while copied < len {
         let want = (len - copied).min(chunk.len());
-        let got = vfs::read_at(&file.entry, file.offset + copied, &mut chunk[..want]);
+        let got = vfs::read_handle(file.handle, file.offset + copied, &mut chunk[..want]);
         if got == 0 {
             break;
         }
@@ -449,45 +591,33 @@ fn sys_fb_info(info_ptr: u64) -> u64 {
     0
 }
 
-fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
-    let Some(target) = *FB_TARGET.lock() else {
-        return u64::MAX;
-    };
-
-    let rect_size = size_of::<DamageRect>();
-    if !validate_user_read(rect_ptr, rect_size) {
-        return u64::MAX;
-    }
-
-    let mut rect_buf = MaybeUninit::<DamageRect>::uninit();
-    unsafe {
-        cpu::copy_from_user_unchecked(
-            rect_buf.as_mut_ptr() as *mut u8,
-            rect_ptr as *const u8,
-            rect_size,
-        );
-    }
-    let rect = unsafe { rect_buf.assume_init() };
+fn present_rect(
+    target: &FbTarget,
+    src_ptr: u64,
+    stride_pixels: u64,
+    rect: &DamageRect,
+    chunk: &mut [u32; PRESENT_CHUNK_PIXELS],
+) -> bool {
     if rect.width == 0 || rect.height == 0 {
-        return 0;
+        return true;
     }
 
     let Some(rect_x_end) = rect.x.checked_add(rect.width) else {
-        return u64::MAX;
+        return false;
     };
     let Some(rect_y_end) = rect.y.checked_add(rect.height) else {
-        return u64::MAX;
+        return false;
     };
     if rect_x_end > target.width || rect_y_end > target.height {
-        return u64::MAX;
+        return false;
     }
 
     let stride_px = stride_pixels as usize;
     if stride_px < rect_x_end as usize {
-        return u64::MAX;
+        return false;
     }
     let Some(row_bytes) = (rect.width as usize).checked_mul(4) else {
-        return u64::MAX;
+        return false;
     };
 
     if rect.x == 0 && rect.width as usize == stride_px {
@@ -495,51 +625,41 @@ fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
             .checked_mul(stride_px)
             .and_then(|v| v.checked_mul(4))
         else {
-            return u64::MAX;
+            return false;
         };
         let Some(total_bytes) = (rect.height as usize).checked_mul(row_bytes) else {
-            return u64::MAX;
+            return false;
         };
         let Some(start_ptr) = src_ptr.checked_add(start_off as u64) else {
-            return u64::MAX;
+            return false;
         };
         if !validate_user_read(start_ptr, total_bytes) {
-            return u64::MAX;
+            return false;
         }
     } else {
-        let mut row_src_ptrs_valid = true;
         for row in 0..rect.height {
             let Some(src_y) = rect.y.checked_add(row) else {
-                row_src_ptrs_valid = false;
-                break;
+                return false;
             };
             let Some(pixel_index) = (src_y as usize)
                 .checked_mul(stride_px)
                 .and_then(|base| base.checked_add(rect.x as usize))
             else {
-                row_src_ptrs_valid = false;
-                break;
+                return false;
             };
             let Some(byte_offset) = pixel_index.checked_mul(4) else {
-                row_src_ptrs_valid = false;
-                break;
+                return false;
             };
             let Some(row_ptr) = src_ptr.checked_add(byte_offset as u64) else {
-                row_src_ptrs_valid = false;
-                break;
+                return false;
             };
             if !validate_user_read(row_ptr, row_bytes) {
-                row_src_ptrs_valid = false;
-                break;
+                return false;
             }
-        }
-        if !row_src_ptrs_valid {
-            return u64::MAX;
         }
     }
 
     let native_xrgb = target.red_shift == 16 && target.green_shift == 8 && target.blue_shift == 0;
-    let mut chunk = [0u32; PRESENT_CHUNK_PIXELS];
     let fb_base = target.addr as *mut u8;
     let fb_pitch = target.pitch_bytes as usize;
 
@@ -594,6 +714,73 @@ fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
         }
     }
 
+    true
+}
+
+fn sys_fb_present(src_ptr: u64, stride_pixels: u64, rect_ptr: u64) -> u64 {
+    let Some(target) = *FB_TARGET.lock() else {
+        return u64::MAX;
+    };
+
+    let rect_size = size_of::<DamageRect>();
+    if !validate_user_read(rect_ptr, rect_size) {
+        return u64::MAX;
+    }
+
+    let mut rect_buf = MaybeUninit::<DamageRect>::uninit();
+    unsafe {
+        cpu::copy_from_user_unchecked(
+            rect_buf.as_mut_ptr() as *mut u8,
+            rect_ptr as *const u8,
+            rect_size,
+        );
+    }
+    let rect = unsafe { rect_buf.assume_init() };
+    let mut chunk = [0u32; PRESENT_CHUNK_PIXELS];
+    if present_rect(&target, src_ptr, stride_pixels, &rect, &mut chunk) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_fb_present_batch(src_ptr: u64, stride_pixels: u64, rects_ptr: u64, count: u64) -> u64 {
+    let Some(target) = *FB_TARGET.lock() else {
+        return u64::MAX;
+    };
+    let count = count as usize;
+    if count == 0 {
+        return 0;
+    }
+    if count > MAX_BATCH_RECTS {
+        return u64::MAX;
+    }
+    let rect_size = size_of::<DamageRect>();
+    let Some(total_bytes) = count.checked_mul(rect_size) else {
+        return u64::MAX;
+    };
+    if !validate_user_read(rects_ptr, total_bytes) {
+        return u64::MAX;
+    }
+    let mut rects = [DamageRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    }; MAX_BATCH_RECTS];
+    unsafe {
+        cpu::copy_from_user_unchecked(
+            rects.as_mut_ptr() as *mut u8,
+            rects_ptr as *const u8,
+            total_bytes,
+        );
+    }
+    let mut chunk = [0u32; PRESENT_CHUNK_PIXELS];
+    for rect in &rects[..count] {
+        if !present_rect(&target, src_ptr, stride_pixels, rect, &mut chunk) {
+            return u64::MAX;
+        }
+    }
     0
 }
 

@@ -268,7 +268,7 @@ pub extern "C" fn _start() -> ! {
 
     if let Some(con) = console.as_mut() {
         con.set_fg(0xc8, 0x4b, 0x24);
-        let _ = writeln!(con, "ferrum-kernel v0.3 (x86_64)");
+        let _ = writeln!(con, "ferrum-kernel v1.0.0 (x86_64)");
         con.set_fg(0xe6, 0xe9, 0xf0);
         let _ = writeln!(con, "limine: base revision {base_rev}");
         let _ = writeln!(con, "arch:   gdt/tss/idt ready");
@@ -548,7 +548,25 @@ fn vfs_self_test(serial: &mut Uart16550) {
     fs.list_dir("/", &mut dir_entries);
     assert_eq!(dir_entries.len(), 1);
     assert_eq!(dir_entries[0].name, "hello.txt");
-    let _ = writeln!(serial, "vfs self-test ok (ustar entries={}, bytes={got})", dir_entries.len());
+    let ram_h = vfs::create_file("notes/test.txt").expect("ramfs create failed");
+    let (ram_h, wrote) = vfs::write_handle(ram_h, 0, b"pulse notes ok").expect("ramfs write failed");
+    assert_eq!(wrote, 14);
+    let mut ram_buf = [0u8; 32];
+    let read_n = vfs::read_handle(ram_h, 0, &mut ram_buf);
+    assert_eq!(&ram_buf[..read_n], b"pulse notes ok");
+    let mut ram_list = Vec::new();
+    vfs::list_dir("notes", &mut ram_list);
+    assert_eq!(ram_list.len(), 1);
+    assert_eq!(ram_list[0].name, "test.txt");
+    assert!(vfs::create_file("../escape.txt").is_err());
+    vfs::unlink_path("notes/test.txt").expect("ramfs unlink failed");
+    assert!(vfs::open_path("notes/test.txt").is_none());
+    assert_eq!(vfs::ramfs_bytes_used(), 0);
+    let _ = writeln!(
+        serial,
+        "vfs self-test ok (ustar entries={}, bytes={got}, ramfs rw/unlink ok)",
+        dir_entries.len()
+    );
 }
 
 #[panic_handler]

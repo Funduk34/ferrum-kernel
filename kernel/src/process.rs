@@ -1,9 +1,10 @@
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ptr;
 
-use crate::abi::{ProcInfo, ProcState};
+use crate::abi::{IpcMsg, PROT_WRITE, ProcInfo, ProcState};
 use crate::arch;
 use crate::arch::x86_64::context;
 use crate::arch::x86_64::gdt;
@@ -14,10 +15,10 @@ use crate::drivers::serial::{COM1_PORT, Uart16550};
 use crate::elf::{self, ElfError};
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
-use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
+use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, PhysFrame, VirtAddr};
 use crate::scheduler::TaskStack;
 use crate::sync::SpinLock;
-use crate::vfs::FileEntry;
+use crate::vfs::FileHandle;
 
 pub const MAX_FDS: usize = 32;
 pub const FD_BASE: usize = 3;
@@ -25,6 +26,9 @@ pub const MAX_PROCS: usize = 32;
 pub const USER_MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_6000_0000_0000;
 pub const MAX_MMAP_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SHM_OBJECTS: usize = 64;
+pub const MAX_SHM_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_IPC_QUEUE: usize = 32;
 
 pub const PROC_FLAG_KILLED: u64 = 1 << 0;
 pub const EXIT_CODE_KILLED: u64 = 137;
@@ -58,8 +62,24 @@ impl ProcessCpuState {
 
 #[derive(Clone, Copy)]
 pub struct OpenFile {
-    pub entry: FileEntry,
+    pub handle: FileHandle,
     pub offset: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ShmMapping {
+    shm_id: u64,
+    va: u64,
+    page_count: u64,
+}
+
+struct ShmObject {
+    id: u64,
+    owner_pid: u64,
+    owner_alive: bool,
+    unlinked: bool,
+    ref_count: usize,
+    frames: Vec<PhysFrame>,
 }
 
 pub struct MmapState {
@@ -112,6 +132,8 @@ pub struct Process {
     pub mapped_pages: Vec<VirtAddr>,
     pub fd_table: [Option<OpenFile>; MAX_FDS],
     pub mmap: MmapState,
+    shm_maps: Vec<ShmMapping>,
+    ipc_queue: VecDeque<IpcMsg>,
     kernel_stack: Option<TaskStack>,
     quantum_left: u8,
 }
@@ -124,8 +146,10 @@ struct KernelMemory {
 
 struct ProcessTable {
     procs: Vec<Box<Process>>,
+    shm_objects: Vec<ShmObject>,
     current: usize,
     next_pid: u64,
+    next_shm_id: u64,
     next_stack_slot: u64,
     free_stacks: Vec<TaskStack>,
     mem: Option<KernelMemory>,
@@ -140,8 +164,10 @@ impl ProcessTable {
     const fn new() -> Self {
         Self {
             procs: Vec::new(),
+            shm_objects: Vec::new(),
             current: 0,
             next_pid: 1,
+            next_shm_id: 1,
             next_stack_slot: 0,
             free_stacks: Vec::new(),
             mem: None,
@@ -318,6 +344,8 @@ pub fn init_bootstrap(hhdm_offset: u64, kernel_cr3: u64) {
         mapped_pages: Vec::new(),
         fd_table: [None; MAX_FDS],
         mmap: MmapState::new(),
+        shm_maps: Vec::new(),
+        ipc_queue: VecDeque::new(),
         kernel_stack: None,
         quantum_left: QUANTUM_TICKS,
     });
@@ -372,27 +400,43 @@ pub fn begin_standalone_user(pmm: &mut BitmapFrameAllocator) {
 }
 
 pub fn end_standalone_user(user_vmm: &mut OffsetPageTable) {
-    let (pages, pmm_ptr) = {
+    let (pages, shm_maps, pmm_ptr) = {
         let mut table = PROCESS_TABLE.lock();
         let pmm_ptr = table.standalone_pmm;
         table.standalone_pmm = ptr::null_mut();
-        let pages = if let Some(proc) = table.current_proc_mut() {
+        let (pages, shm_maps) = if let Some(proc) = table.current_proc_mut() {
             proc.fd_table = [None; MAX_FDS];
+            proc.ipc_queue.clear();
             proc.mmap.next_va = USER_MMAP_BASE;
-            core::mem::take(&mut proc.mmap.pages)
+            (
+                core::mem::take(&mut proc.mmap.pages),
+                core::mem::take(&mut proc.shm_maps),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        (pages, pmm_ptr)
+        (pages, shm_maps, pmm_ptr)
     };
     if pmm_ptr.is_null() {
         return;
     }
     let pmm = unsafe { &mut *pmm_ptr };
+    for mapping in &shm_maps {
+        for i in 0..mapping.page_count {
+            let _ = user_vmm.unmap_page(VirtAddr::new(mapping.va + i * PAGE_SIZE));
+        }
+    }
     for addr in pages {
         if let Ok(frame) = user_vmm.unmap_page(VirtAddr::new(addr)) {
             pmm.dealloc_frame(frame);
         }
+    }
+    let mut table = PROCESS_TABLE.lock();
+    for mapping in shm_maps {
+        if let Some(shm) = table.shm_objects.iter_mut().find(|s| s.id == mapping.shm_id) {
+            shm.ref_count = shm.ref_count.saturating_sub(1);
+        }
+        release_shm_if_dead(&mut table, mapping.shm_id);
     }
 }
 
@@ -418,16 +462,25 @@ pub fn check_killed_from_user() {
     }
 }
 
-pub fn open_fd(entry: FileEntry) -> Option<u64> {
+pub fn open_fd(handle: FileHandle) -> Option<u64> {
     let mut table = PROCESS_TABLE.lock();
     let proc = table.current_proc_mut()?;
     for (slot, item) in proc.fd_table.iter_mut().enumerate() {
         if item.is_none() {
-            *item = Some(OpenFile { entry, offset: 0 });
+            *item = Some(OpenFile { handle, offset: 0 });
             return Some((FD_BASE + slot) as u64);
         }
     }
     None
+}
+
+pub fn update_fd_handle(slot: usize, handle: FileHandle) {
+    let mut table = PROCESS_TABLE.lock();
+    if let Some(proc) = table.current_proc_mut()
+        && let Some(Some(file)) = proc.fd_table.get_mut(slot)
+    {
+        file.handle = handle;
+    }
 }
 
 pub fn get_fd(slot: usize) -> Option<OpenFile> {
@@ -523,6 +576,12 @@ pub fn munmap_range(addr: u64, end: u64) -> bool {
     let Some(proc) = table.current_proc_mut() else {
         return false;
     };
+    for m in &proc.shm_maps {
+        let m_end = m.va.saturating_add(m.page_count * PAGE_SIZE);
+        if addr < m_end && end > m.va {
+            return false;
+        }
+    }
     let mut vmm = unsafe { OffsetPageTable::active(hhdm) };
     let pmm = unsafe { &mut *pmm_ptr };
 
@@ -539,6 +598,170 @@ pub fn munmap_range(addr: u64, end: u64) -> bool {
         }
     }
     true
+}
+
+pub fn shm_create(len: u64) -> Option<u64> {
+    if len == 0 || len > MAX_SHM_BYTES {
+        return None;
+    }
+    let aligned_len = len.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1))?;
+    let page_count = (aligned_len / PAGE_SIZE) as usize;
+    let mut table = PROCESS_TABLE.lock();
+    if table.shm_objects.len() >= MAX_SHM_OBJECTS {
+        return None;
+    }
+    let hhdm = table.hhdm_offset;
+    let owner_pid = table.current_proc().map(|p| p.pid).unwrap_or(0);
+    let pmm_ptr = table.active_pmm_ptr();
+    if pmm_ptr.is_null() {
+        return None;
+    }
+    let pmm = unsafe { &mut *pmm_ptr };
+    let mut frames = Vec::with_capacity(page_count);
+    for _ in 0..page_count {
+        let Some(frame) = pmm.alloc_frame() else {
+            for f in frames {
+                pmm.dealloc_frame(f);
+            }
+            return None;
+        };
+        unsafe {
+            let dst = (frame.start_address().as_u64() + hhdm) as *mut u8;
+            ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        frames.push(frame);
+    }
+    let id = table.next_shm_id;
+    table.next_shm_id += 1;
+    table.shm_objects.push(ShmObject {
+        id,
+        owner_pid,
+        owner_alive: true,
+        unlinked: false,
+        ref_count: 0,
+        frames,
+    });
+    Some(id)
+}
+
+pub fn shm_map(shm_id: u64, prot: u64) -> Option<u64> {
+    let mut flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE;
+    if (prot & PROT_WRITE) != 0 {
+        flags = flags | PageFlags::WRITABLE;
+    }
+    let mut table = PROCESS_TABLE.lock();
+    let hhdm = table.hhdm_offset;
+    let pmm_ptr = table.active_pmm_ptr();
+    if pmm_ptr.is_null() {
+        return None;
+    }
+    let shm_idx = table.shm_objects.iter().position(|s| s.id == shm_id && !s.unlinked)?;
+    let page_count = table.shm_objects[shm_idx].frames.len() as u64;
+    let aligned_len = page_count.checked_mul(PAGE_SIZE)?;
+
+    let cur_idx = table.current;
+    let start_va = table.procs[cur_idx].mmap.next_va;
+    let end_va = start_va.checked_add(aligned_len)?;
+    if end_va > USER_MMAP_LIMIT {
+        return None;
+    }
+
+    let mut vmm = unsafe { OffsetPageTable::active(hhdm) };
+    let pmm = unsafe { &mut *pmm_ptr };
+    let mut mapped = 0u64;
+    for i in 0..page_count {
+        let frame = table.shm_objects[shm_idx].frames[i as usize];
+        let va = start_va + i * PAGE_SIZE;
+        if vmm.map_page(VirtAddr::new(va), frame, flags, pmm).is_err() {
+            for j in 0..mapped {
+                let _ = vmm.unmap_page(VirtAddr::new(start_va + j * PAGE_SIZE));
+            }
+            return None;
+        }
+        mapped += 1;
+    }
+
+    table.shm_objects[shm_idx].ref_count += 1;
+    table.procs[cur_idx].mmap.next_va = end_va;
+    table.procs[cur_idx].shm_maps.push(ShmMapping {
+        shm_id,
+        va: start_va,
+        page_count,
+    });
+    Some(start_va)
+}
+
+fn release_shm_if_dead(table: &mut ProcessTable, shm_id: u64) {
+    let Some(pos) = table.shm_objects.iter().position(|s| s.id == shm_id) else {
+        return;
+    };
+    let should_free = {
+        let shm = &table.shm_objects[pos];
+        shm.ref_count == 0 && (shm.unlinked || !shm.owner_alive)
+    };
+    if !should_free {
+        return;
+    }
+    let dead = table.shm_objects.remove(pos);
+    let pmm_ptr = table.active_pmm_ptr();
+    if !pmm_ptr.is_null() {
+        let pmm = unsafe { &mut *pmm_ptr };
+        for f in dead.frames {
+            pmm.dealloc_frame(f);
+        }
+    }
+}
+
+pub fn shm_unmap(va: u64) -> bool {
+    let mut table = PROCESS_TABLE.lock();
+    let hhdm = table.hhdm_offset;
+    let cur_idx = table.current;
+    let Some(pos) = table.procs[cur_idx].shm_maps.iter().position(|m| m.va == va) else {
+        return false;
+    };
+    let mapping = table.procs[cur_idx].shm_maps.remove(pos);
+    let mut vmm = unsafe { OffsetPageTable::active(hhdm) };
+    for i in 0..mapping.page_count {
+        let _ = vmm.unmap_page(VirtAddr::new(mapping.va + i * PAGE_SIZE));
+    }
+    if let Some(shm) = table.shm_objects.iter_mut().find(|s| s.id == mapping.shm_id) {
+        shm.ref_count = shm.ref_count.saturating_sub(1);
+    }
+    release_shm_if_dead(&mut table, mapping.shm_id);
+    true
+}
+
+pub fn shm_unlink(shm_id: u64) -> bool {
+    let mut table = PROCESS_TABLE.lock();
+    let Some(shm) = table.shm_objects.iter_mut().find(|s| s.id == shm_id) else {
+        return false;
+    };
+    shm.unlinked = true;
+    release_shm_if_dead(&mut table, shm_id);
+    true
+}
+
+pub fn ipc_send(dst_pid: u64, mut msg: IpcMsg) -> bool {
+    if dst_pid == 0 || (msg.payload_len as usize) > msg.payload.len() {
+        return false;
+    }
+    let mut table = PROCESS_TABLE.lock();
+    let sender = table.current_proc().map(|p| p.pid).unwrap_or(0);
+    let Some(dst) = table.procs.iter_mut().find(|p| p.pid == dst_pid) else {
+        return false;
+    };
+    if dst.state == InternalState::Zombie || dst.ipc_queue.len() >= MAX_IPC_QUEUE {
+        return false;
+    }
+    msg.sender_pid = sender;
+    dst.ipc_queue.push_back(msg);
+    true
+}
+
+pub fn ipc_recv() -> Option<IpcMsg> {
+    let mut table = PROCESS_TABLE.lock();
+    let proc = table.current_proc_mut()?;
+    proc.ipc_queue.pop_front()
 }
 
 pub fn spawn_elf(path: &str, data: &[u8], parent_pid: u64) -> Result<u64, ElfError> {
@@ -585,6 +808,8 @@ pub fn spawn_elf(path: &str, data: &[u8], parent_pid: u64) -> Result<u64, ElfErr
         mapped_pages: loaded.mapped_pages,
         fd_table: [None; MAX_FDS],
         mmap: MmapState::new(),
+        shm_maps: Vec::new(),
+        ipc_queue: VecDeque::new(),
         kernel_stack: Some(stack),
         quantum_left: QUANTUM_TICKS,
     });
@@ -779,12 +1004,21 @@ fn finish_current_process(exit_code: u64) -> ! {
         let mut user_vmm = table.procs[idx].user_vmm.take();
         let mapped_pages = core::mem::take(&mut table.procs[idx].mapped_pages);
         let mmap_pages = core::mem::take(&mut table.procs[idx].mmap.pages);
+        let shm_maps = core::mem::take(&mut table.procs[idx].shm_maps);
+        table.procs[idx].ipc_queue.clear();
         table.procs[idx].mmap.next_va = USER_MMAP_BASE;
         table.procs[idx].fd_table = [None; MAX_FDS];
 
         let leaked = if let Some(mem) = table.mem.as_mut() {
             let mut failed = 0usize;
             if let Some(mut vmm) = user_vmm.take() {
+                for mapping in &shm_maps {
+                    for i in 0..mapping.page_count {
+                        if vmm.unmap_page(VirtAddr::new(mapping.va + i * PAGE_SIZE)).is_err() {
+                            failed += 1;
+                        }
+                    }
+                }
                 for addr in mmap_pages {
                     match vmm.unmap_page(VirtAddr::new(addr)) {
                         Ok(frame) => mem.pmm.dealloc_frame(frame),
@@ -805,6 +1039,26 @@ fn finish_current_process(exit_code: u64) -> ! {
         } else {
             0usize
         };
+
+        for mapping in shm_maps {
+            if let Some(shm) = table.shm_objects.iter_mut().find(|s| s.id == mapping.shm_id) {
+                shm.ref_count = shm.ref_count.saturating_sub(1);
+            }
+            release_shm_if_dead(&mut table, mapping.shm_id);
+        }
+
+        let owned_ids: Vec<u64> = table
+            .shm_objects
+            .iter()
+            .filter(|s| s.owner_pid == pid)
+            .map(|s| s.id)
+            .collect();
+        for shm_id in owned_ids {
+            if let Some(shm) = table.shm_objects.iter_mut().find(|s| s.id == shm_id) {
+                shm.owner_alive = false;
+            }
+            release_shm_if_dead(&mut table, shm_id);
+        }
 
         table.procs[idx].exit_code = exit_code;
         table.procs[idx].state = InternalState::Zombie;

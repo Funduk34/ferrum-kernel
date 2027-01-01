@@ -6,7 +6,7 @@ use crate::memory::{FrameAllocator, MapError, PAGE_SIZE, PageFlags, PageMapper, 
 use crate::sync::SpinLock;
 
 pub const HEAP_START: u64 = 0xffff_a000_0000_0000;
-pub const HEAP_SIZE: usize = 1024 * 1024;
+pub const HEAP_SIZE: usize = 2 * 1024 * 1024;
 
 #[repr(C)]
 struct ListNode {

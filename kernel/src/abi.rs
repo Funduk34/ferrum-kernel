@@ -15,6 +15,8 @@ pub const SYS_SPAWN: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT: u64 = 61;
 pub const SYS_KILL: u64 = 62;
+pub const SYS_CREATE: u64 = 85;
+pub const SYS_UNLINK: u64 = 87;
 pub const SYS_TICKS: u64 = 228;
 pub const SYS_FB_INFO: u64 = 256;
 pub const SYS_FB_PRESENT: u64 = 257;
@@ -23,6 +25,14 @@ pub const SYS_POWEROFF: u64 = 259;
 pub const SYS_READDIR: u64 = 260;
 pub const SYS_PS: u64 = 261;
 pub const SYS_WALLCLOCK: u64 = 262;
+pub const SYS_SHM_CREATE: u64 = 263;
+pub const SYS_SHM_MAP: u64 = 264;
+pub const SYS_SHM_UNMAP: u64 = 265;
+pub const SYS_SHM_UNLINK: u64 = 266;
+pub const SYS_IPC_SEND: u64 = 267;
+pub const SYS_IPC_RECV: u64 = 268;
+pub const SYS_FB_PRESENT_BATCH: u64 = 269;
+pub const SYS_FWRITE: u64 = 270;
 
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -179,6 +189,15 @@ pub struct WallClock {
     pub weekday: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpcMsg {
+    pub sender_pid: u64,
+    pub kind: u32,
+    pub payload_len: u32,
+    pub payload: [u8; 48],
+}
+
 const _: () = assert!(size_of::<FbInfo>() == 16);
 const _: () = assert!(align_of::<FbInfo>() == 4);
 const _: () = assert!(size_of::<DamageRect>() == 16);
@@ -191,3 +210,5 @@ const _: () = assert!(size_of::<ProcInfo>() == 80);
 const _: () = assert!(align_of::<ProcInfo>() == 8);
 const _: () = assert!(size_of::<WallClock>() == 8);
 const _: () = assert!(align_of::<WallClock>() == 2);
+const _: () = assert!(size_of::<IpcMsg>() == 64);
+const _: () = assert!(align_of::<IpcMsg>() == 8);
