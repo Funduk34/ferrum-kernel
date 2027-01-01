@@ -8,6 +8,7 @@ mod arch;
 mod drivers;
 mod elf;
 mod memory;
+mod process;
 mod scheduler;
 mod sync;
 mod user;
@@ -31,7 +32,7 @@ use crate::arch::x86_64::{cpu, halt_once, pic, pit, syscall};
 use crate::drivers::framebuffer::FramebufferConsole;
 use crate::drivers::keyboard::Ps2Keyboard;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
-use crate::drivers::{DisplayConsole, InputDevice, SerialDevice, input, mouse};
+use crate::drivers::{DisplayConsole, InputDevice, SerialDevice, input, mouse, rtc};
 use crate::memory::heap;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
@@ -183,6 +184,13 @@ pub extern "C" fn _start() -> ! {
     });
 
     syscall::init(hhdm_offset, fb_target);
+    process::init_bootstrap(hhdm_offset, vmm.pml4_address().as_u64());
+    let now = rtc::read_wallclock();
+    let _ = writeln!(
+        serial,
+        "rtc: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year, now.month, now.day, now.hour, now.minute, now.second
+    );
     let frames_before_user = pmm.free_frames();
     let (ring3_exit, user_pml4_a) = user::run_ring3_self_test(&vmm, &mut pmm, hhdm_offset);
     assert_eq!(ring3_exit, 42);
@@ -225,18 +233,23 @@ pub extern "C" fn _start() -> ! {
         };
         if let Some(target_elf) = elf_bytes {
             let frames_before_elf = pmm.free_frames();
+            let kernel_cr3 = vmm.pml4_address().as_u64();
+            let _ = writeln!(serial, "starting init process (kernel_cr3={kernel_cr3:#x})");
+            process::attach_kernel_memory(vmm, pmm, hhdm_offset);
             input::clear();
-            match elf::run_elf(target_elf, &vmm, &mut pmm, hhdm_offset) {
-                Ok(code) => {
-                    let leaked = frames_before_elf.saturating_sub(pmm.free_frames());
+            match process::spawn_elf("desktop", target_elf, 0) {
+                Ok(pid) => {
+                    let code = process::wait_pid(pid).unwrap_or(u64::MAX);
+                    let leaked = frames_before_elf.saturating_sub(process::free_frames());
                     let _ = writeln!(
                         serial,
-                        "elf module exited (code={code}, leaked_frames={leaked})"
+                        "elf module exited (pid={pid}, code={code}, leaked_frames={leaked})"
                     );
                     halt_loop();
                 }
                 Err(err) => {
                     let _ = writeln!(serial, "elf module error: {err:?}");
+                    halt_loop();
                 }
             }
         }

@@ -1,18 +1,18 @@
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::mem::{MaybeUninit, size_of};
-use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
     DamageRect, FbInfo, FsDirEntry, InputEvent, MAX_WRITE_LEN, PROT_EXEC, PROT_READ, PROT_WRITE,
-    PixelFormat, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
-    SYS_POLL_EVENT, SYS_POWEROFF, SYS_READ, SYS_READDIR, SYS_TICKS, SYS_WRITE, SYS_YIELD,
-    USER_ADDR_LIMIT,
+    PixelFormat, ProcInfo, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_GETPID, SYS_KILL,
+    SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ, SYS_READDIR,
+    SYS_SPAWN, SYS_TICKS, SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD, USER_ADDR_LIMIT,
+    WallClock,
 };
 use crate::arch;
 use crate::arch::x86_64::cpu;
-use crate::arch::x86_64::gdt::{self, KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR};
+use crate::arch::x86_64::gdt::{KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::arch::x86_64::msr::{
     EFER_SCE, FMASK_AC, FMASK_DF, FMASK_IF, FMASK_NT, FMASK_TF, IA32_EFER, IA32_LSTAR, IA32_SFMASK,
     IA32_STAR, rdmsr, wrmsr,
@@ -21,53 +21,20 @@ use crate::arch::x86_64::pit;
 use crate::arch::x86_64::port::outw;
 use crate::drivers::SerialDevice;
 use crate::drivers::input;
+use crate::drivers::rtc;
 use crate::drivers::serial::{COM1_PORT, Uart16550};
-use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
-use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
+use crate::memory::{PAGE_SIZE, PageFlags};
+use crate::process::{self, FD_BASE, MAX_FDS, MAX_MMAP_BYTES, USER_MMAP_BASE, USER_MMAP_LIMIT};
 use crate::sync::SpinLock;
-use crate::vfs::{self, FileEntry, FileKind};
+use crate::vfs::{self, FileKind};
 
-const MAX_FDS: usize = 32;
-const FD_BASE: usize = 3;
 const MAX_PATH_LEN: usize = 256;
 const MAX_READ_LEN: usize = 65536;
-
-#[derive(Clone, Copy)]
-struct OpenFile {
-    entry: FileEntry,
-    offset: usize,
-}
-
-static FD_TABLE: SpinLock<[Option<OpenFile>; MAX_FDS]> = SpinLock::new([None; MAX_FDS]);
-
 const SYSRET_BASE_SELECTOR: u64 = 0x10;
 const USER_RFLAGS_MASK: u64 = 0x0020_0AD7;
 const PRESENT_CHUNK_PIXELS: usize = 1024;
-const USER_MMAP_BASE: u64 = 0x0000_2000_0000_0000;
-const USER_MMAP_LIMIT: u64 = 0x0000_6000_0000_0000;
-const MAX_MMAP_BYTES: u64 = 64 * 1024 * 1024;
 const VALID_PROT_MASK: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
-
-struct MmapState {
-    next_va: u64,
-    pages: Vec<u64>,
-    pmm: *mut BitmapFrameAllocator,
-}
-
-unsafe impl Send for MmapState {}
-
-impl MmapState {
-    const fn new() -> Self {
-        Self {
-            next_va: USER_MMAP_BASE,
-            pages: Vec::new(),
-            pmm: ptr::null_mut(),
-        }
-    }
-}
-
-static USER_MMAP: SpinLock<MmapState> = SpinLock::new(MmapState::new());
 
 #[derive(Clone, Copy)]
 pub struct FbTarget {
@@ -84,15 +51,6 @@ pub struct FbTarget {
 static ACTIVE_HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FB_TARGET: SpinLock<Option<FbTarget>> = SpinLock::new(None);
 
-#[unsafe(no_mangle)]
-static mut FERRUM_KERNEL_SYSCALL_RSP: u64 = 0;
-
-#[unsafe(no_mangle)]
-static mut FERRUM_USER_RSP_SAVE: u64 = 0;
-
-#[unsafe(no_mangle)]
-static mut FERRUM_KERNEL_RETURN_RSP: u64 = 0;
-
 unsafe extern "C" {
     fn ferrum_syscall_entry();
     fn ferrum_enter_user(entry: u64, user_rsp: u64) -> u64;
@@ -103,8 +61,6 @@ pub fn init(hhdm_offset: u64, fb_target: Option<FbTarget>) {
     ACTIVE_HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
     *FB_TARGET.lock() = fb_target;
     unsafe {
-        FERRUM_KERNEL_SYSCALL_RSP = gdt::kernel_rsp0();
-
         let efer = rdmsr(IA32_EFER) | EFER_SCE;
         wrmsr(IA32_EFER, efer);
 
@@ -116,34 +72,6 @@ pub fn init(hhdm_offset: u64, fb_target: Option<FbTarget>) {
             IA32_SFMASK,
             FMASK_TF | FMASK_IF | FMASK_DF | FMASK_NT | FMASK_AC,
         );
-    }
-}
-
-pub fn begin_user_mmap(pmm: &mut BitmapFrameAllocator) {
-    let mut state = USER_MMAP.lock();
-    state.next_va = USER_MMAP_BASE;
-    state.pages.clear();
-    state.pmm = pmm as *mut BitmapFrameAllocator;
-}
-
-pub fn end_user_mmap(user_vmm: &mut OffsetPageTable) {
-    *FD_TABLE.lock() = [None; MAX_FDS];
-    let (pages, pmm_ptr) = {
-        let mut state = USER_MMAP.lock();
-        let pages = core::mem::take(&mut state.pages);
-        let pmm_ptr = state.pmm;
-        state.pmm = ptr::null_mut();
-        state.next_va = USER_MMAP_BASE;
-        (pages, pmm_ptr)
-    };
-    if pmm_ptr.is_null() {
-        return;
-    }
-    let pmm = unsafe { &mut *pmm_ptr };
-    for addr in pages {
-        if let Ok(frame) = user_vmm.unmap_page(VirtAddr::new(addr)) {
-            pmm.dealloc_frame(frame);
-        }
     }
 }
 
@@ -159,7 +87,7 @@ pub fn abort_user(code: u64) -> ! {
 }
 
 extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
-    match num {
+    let result = match num {
         SYS_READ => sys_read(arg1, arg2, arg3),
         SYS_WRITE => sys_write(arg1, arg2),
         SYS_OPEN => sys_open(arg1, arg2),
@@ -167,15 +95,23 @@ extern "C" fn syscall_dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         SYS_MMAP => sys_mmap(arg1, arg2, arg3),
         SYS_MUNMAP => sys_munmap(arg1, arg2),
         SYS_YIELD => sys_yield(),
+        SYS_GETPID => process::current_pid(),
+        SYS_SPAWN => sys_spawn(arg1, arg2),
         SYS_EXIT => abort_user(arg1),
+        SYS_WAIT => sys_wait(arg1),
+        SYS_KILL => sys_kill(arg1),
         SYS_TICKS => pit::ticks(),
         SYS_FB_INFO => sys_fb_info(arg1),
         SYS_FB_PRESENT => sys_fb_present(arg1, arg2, arg3),
         SYS_POLL_EVENT => sys_poll_event(arg1),
         SYS_POWEROFF => sys_poweroff(),
         SYS_READDIR => sys_readdir(arg1, arg2, arg3, arg4),
+        SYS_PS => sys_ps(arg1, arg2),
+        SYS_WALLCLOCK => sys_wallclock(arg1),
         _ => u64::MAX,
-    }
+    };
+    process::check_killed_from_user();
+    result
 }
 
 fn read_user_path(ptr: u64, len: u64, buf: &mut [u8; MAX_PATH_LEN]) -> Option<&str> {
@@ -191,6 +127,68 @@ fn read_user_path(ptr: u64, len: u64, buf: &mut [u8; MAX_PATH_LEN]) -> Option<&s
     core::str::from_utf8(&buf[..len]).ok()
 }
 
+fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let Some(path) = read_user_path(path_ptr, path_len, &mut path_buf) else {
+        return u64::MAX;
+    };
+    let Some(entry) = vfs::lookup(path) else {
+        return u64::MAX;
+    };
+    if entry.kind != FileKind::File {
+        return u64::MAX;
+    }
+    let parent_pid = process::current_pid();
+    match process::spawn_elf(path, entry.data, parent_pid) {
+        Ok(pid) => pid,
+        Err(_) => u64::MAX,
+    }
+}
+
+fn sys_wait(pid: u64) -> u64 {
+    match process::wait_pid(pid) {
+        Some(code) => code,
+        None => u64::MAX,
+    }
+}
+
+fn sys_kill(pid: u64) -> u64 {
+    match process::kill_pid(pid) {
+        Ok(()) => 0,
+        Err(()) => u64::MAX,
+    }
+}
+
+fn sys_ps(index: u64, info_ptr: u64) -> u64 {
+    let size = size_of::<ProcInfo>();
+    if !validate_user_write(info_ptr, size) {
+        return u64::MAX;
+    }
+    let Some(info) = process::list_proc(index as usize) else {
+        return 0;
+    };
+    let mut raw = [0u8; size_of::<ProcInfo>()];
+    unsafe {
+        (raw.as_mut_ptr() as *mut ProcInfo).write(info);
+        cpu::copy_to_user_unchecked(info_ptr as *mut u8, raw.as_ptr(), size);
+    }
+    1
+}
+
+fn sys_wallclock(time_ptr: u64) -> u64 {
+    let size = size_of::<WallClock>();
+    if !validate_user_write(time_ptr, size) {
+        return u64::MAX;
+    }
+    let clock = rtc::read_wallclock();
+    let mut raw = [0u8; size_of::<WallClock>()];
+    unsafe {
+        (raw.as_mut_ptr() as *mut WallClock).write(clock);
+        cpu::copy_to_user_unchecked(time_ptr as *mut u8, raw.as_ptr(), size);
+    }
+    0
+}
+
 fn sys_open(path_ptr: u64, path_len: u64) -> u64 {
     let mut path_buf = [0u8; MAX_PATH_LEN];
     let Some(path) = read_user_path(path_ptr, path_len, &mut path_buf) else {
@@ -202,14 +200,7 @@ fn sys_open(path_ptr: u64, path_len: u64) -> u64 {
     if entry.kind != FileKind::File {
         return u64::MAX;
     }
-    let mut fds = FD_TABLE.lock();
-    for (slot, item) in fds.iter_mut().enumerate() {
-        if item.is_none() {
-            *item = Some(OpenFile { entry, offset: 0 });
-            return (FD_BASE + slot) as u64;
-        }
-    }
-    u64::MAX
+    process::open_fd(entry).unwrap_or(u64::MAX)
 }
 
 fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
@@ -229,19 +220,15 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         return u64::MAX;
     }
 
-    let (entry, start_offset) = {
-        let fds = FD_TABLE.lock();
-        let Some(file) = fds[slot] else {
-            return u64::MAX;
-        };
-        (file.entry, file.offset)
+    let Some(file) = process::get_fd(slot) else {
+        return u64::MAX;
     };
 
     let mut chunk = [0u8; 512];
     let mut copied = 0usize;
     while copied < len {
         let want = (len - copied).min(chunk.len());
-        let got = vfs::read_at(&entry, start_offset + copied, &mut chunk[..want]);
+        let got = vfs::read_at(&file.entry, file.offset + copied, &mut chunk[..want]);
         if got == 0 {
             break;
         }
@@ -258,9 +245,7 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         }
     }
 
-    if let Some(file) = FD_TABLE.lock()[slot].as_mut() {
-        file.offset = file.offset.saturating_add(copied);
-    }
+    process::advance_fd(slot, copied);
     copied as u64
 }
 
@@ -273,12 +258,11 @@ fn sys_close(fd: u64) -> u64 {
     if slot >= MAX_FDS {
         return u64::MAX;
     }
-    let mut fds = FD_TABLE.lock();
-    if fds[slot].is_none() {
-        return u64::MAX;
+    if process::close_fd(slot) {
+        0
+    } else {
+        u64::MAX
     }
-    fds[slot] = None;
-    0
 }
 
 fn sys_readdir(path_ptr: u64, path_len: u64, index: u64, entry_ptr: u64) -> u64 {
@@ -339,57 +323,7 @@ fn sys_mmap(addr_hint: u64, len: u64, prot: u64) -> u64 {
         flags = flags | PageFlags::NO_EXECUTE;
     }
 
-    let hhdm_offset = ACTIVE_HHDM_OFFSET.load(Ordering::Acquire);
-    let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
-
-    let mut state = USER_MMAP.lock();
-    if state.pmm.is_null() {
-        return u64::MAX;
-    }
-    let start_va = state.next_va;
-    let Some(end_va) = start_va.checked_add(aligned_len) else {
-        return u64::MAX;
-    };
-    if end_va > USER_MMAP_LIMIT {
-        return u64::MAX;
-    }
-
-    let pmm = unsafe { &mut *state.pmm };
-    let mut mapped_count = 0u64;
-
-    for i in 0..page_count {
-        let va = start_va + i * PAGE_SIZE;
-        let Some(frame) = pmm.alloc_frame() else {
-            for j in 0..mapped_count {
-                let rollback_va = start_va + j * PAGE_SIZE;
-                if let Ok(f) = vmm.unmap_page(VirtAddr::new(rollback_va)) {
-                    pmm.dealloc_frame(f);
-                }
-                let _ = state.pages.pop();
-            }
-            return u64::MAX;
-        };
-        unsafe {
-            let dst = (frame.start_address().as_u64() + hhdm_offset) as *mut u8;
-            ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
-        }
-        if vmm.map_page(VirtAddr::new(va), frame, flags, pmm).is_err() {
-            pmm.dealloc_frame(frame);
-            for j in 0..mapped_count {
-                let rollback_va = start_va + j * PAGE_SIZE;
-                if let Ok(f) = vmm.unmap_page(VirtAddr::new(rollback_va)) {
-                    pmm.dealloc_frame(f);
-                }
-                let _ = state.pages.pop();
-            }
-            return u64::MAX;
-        }
-        state.pages.push(va);
-        mapped_count += 1;
-    }
-
-    state.next_va = end_va;
-    start_va
+    process::mmap_alloc(aligned_len, page_count, flags).unwrap_or(u64::MAX)
 }
 
 fn sys_munmap(addr: u64, len: u64) -> u64 {
@@ -405,29 +339,11 @@ fn sys_munmap(addr: u64, len: u64) -> u64 {
     if addr < USER_MMAP_BASE || end > USER_MMAP_LIMIT {
         return u64::MAX;
     }
-
-    let hhdm_offset = ACTIVE_HHDM_OFFSET.load(Ordering::Acquire);
-    let mut vmm = unsafe { OffsetPageTable::active(hhdm_offset) };
-    let mut state = USER_MMAP.lock();
-    if state.pmm.is_null() {
-        return u64::MAX;
+    if process::munmap_range(addr, end) {
+        0
+    } else {
+        u64::MAX
     }
-    let pmm = unsafe { &mut *state.pmm };
-
-    let mut idx = 0usize;
-    while idx < state.pages.len() {
-        let va = state.pages[idx];
-        if va >= addr && va < end {
-            if let Ok(frame) = vmm.unmap_page(VirtAddr::new(va)) {
-                pmm.dealloc_frame(frame);
-            }
-            state.pages.swap_remove(idx);
-        } else {
-            idx += 1;
-        }
-    }
-
-    0
 }
 
 fn validate_user_read(ptr: u64, len: usize) -> bool {
@@ -470,8 +386,10 @@ fn sys_poweroff() -> ! {
 }
 
 fn sys_yield() -> u64 {
-    unsafe {
-        asm!("sti", "hlt", "cli", options(nomem, nostack));
+    if !process::yield_current() {
+        unsafe {
+            asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
     }
     0
 }
@@ -704,7 +622,7 @@ global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    "    mov [rip + FERRUM_KERNEL_RETURN_RSP], rsp",
+    "    mov gs:[16], rsp",
     "    push {user_ds}",
     "    push rsi",
     "    push 0x202",
@@ -728,11 +646,12 @@ global_asm!(
     "    xor r13, r13",
     "    xor r14, r14",
     "    xor r15, r15",
+    "    swapgs",
     "    iretq",
     ".global ferrum_exit_to_kernel",
     "ferrum_exit_to_kernel:",
     "    mov rax, rdi",
-    "    mov rsp, [rip + FERRUM_KERNEL_RETURN_RSP]",
+    "    mov rsp, gs:[16]",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -742,9 +661,10 @@ global_asm!(
     "    ret",
     ".global ferrum_syscall_entry",
     "ferrum_syscall_entry:",
-    "    mov [rip + FERRUM_USER_RSP_SAVE], rsp",
-    "    mov rsp, [rip + FERRUM_KERNEL_SYSCALL_RSP]",
-    "    push qword ptr [rip + FERRUM_USER_RSP_SAVE]",
+    "    swapgs",
+    "    mov gs:[8], rsp",
+    "    mov rsp, gs:[0]",
+    "    push qword ptr gs:[8]",
     "    push r11",
     "    push rcx",
     "    push rbp",
@@ -781,6 +701,7 @@ global_asm!(
     "    xor r8, r8",
     "    xor r9, r9",
     "    xor r10, r10",
+    "    swapgs",
     "    pop rsp",
     "    sysretq",
     "2:",

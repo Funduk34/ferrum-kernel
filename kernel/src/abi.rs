@@ -10,13 +10,19 @@ pub const SYS_CLOSE: u64 = 3;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_YIELD: u64 = 24;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_SPAWN: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_WAIT: u64 = 61;
+pub const SYS_KILL: u64 = 62;
 pub const SYS_TICKS: u64 = 228;
 pub const SYS_FB_INFO: u64 = 256;
 pub const SYS_FB_PRESENT: u64 = 257;
 pub const SYS_POLL_EVENT: u64 = 258;
 pub const SYS_POWEROFF: u64 = 259;
 pub const SYS_READDIR: u64 = 260;
+pub const SYS_PS: u64 = 261;
+pub const SYS_WALLCLOCK: u64 = 262;
 
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -140,6 +146,39 @@ pub enum InputEvent {
     Quit,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcState {
+    Ready = 0,
+    Running = 1,
+    Zombie = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u64,
+    pub cr3: u64,
+    pub user_pages: u64,
+    pub mmap_pages: u64,
+    pub exit_code: u64,
+    pub state: ProcState,
+    pub name_len: u32,
+    pub name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClock {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub weekday: u8,
+}
+
 const _: () = assert!(size_of::<FbInfo>() == 16);
 const _: () = assert!(align_of::<FbInfo>() == 4);
 const _: () = assert!(size_of::<DamageRect>() == 16);
@@ -148,3 +187,7 @@ const _: () = assert!(size_of::<InputEvent>() == 24);
 const _: () = assert!(align_of::<InputEvent>() == 8);
 const _: () = assert!(size_of::<FsDirEntry>() == 80);
 const _: () = assert!(align_of::<FsDirEntry>() == 8);
+const _: () = assert!(size_of::<ProcInfo>() == 80);
+const _: () = assert!(align_of::<ProcInfo>() == 8);
+const _: () = assert!(size_of::<WallClock>() == 8);
+const _: () = assert!(align_of::<WallClock>() == 2);

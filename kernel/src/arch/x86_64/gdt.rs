@@ -107,6 +107,12 @@ pub fn kernel_rsp0() -> u64 {
     (PRIVILEGE_STACK.get() as u64) + STACK_SIZE as u64
 }
 
+pub fn set_kernel_rsp0(rsp0: u64) {
+    unsafe {
+        (*TSS.get()).rsp[0] = rsp0;
+    }
+}
+
 pub fn init() {
     unsafe {
         let df_end = (DOUBLE_FAULT_STACK.get() as u64) + STACK_SIZE as u64;

@@ -2,10 +2,16 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use crate::abi::USER_ADDR_LIMIT;
-use crate::arch::x86_64::syscall;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
+
+pub struct LoadedElf {
+    pub user_vmm: OffsetPageTable,
+    pub mapped_pages: Vec<VirtAddr>,
+    pub entry: u64,
+    pub stack_top: u64,
+}
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -80,7 +86,7 @@ fn parse_phdr(data: &[u8], offset: usize) -> Option<ProgramHeader> {
     })
 }
 
-fn cleanup_user_space(
+pub fn cleanup_user_space(
     mut user_vmm: OffsetPageTable,
     mapped_pages: &[VirtAddr],
     pmm: &mut impl FrameAllocator,
@@ -95,12 +101,12 @@ fn cleanup_user_space(
     }
 }
 
-pub fn run_elf(
+pub fn load_elf(
     data: &[u8],
     kernel_vmm: &OffsetPageTable,
     pmm: &mut BitmapFrameAllocator,
     hhdm_offset: u64,
-) -> Result<u64, ElfError> {
+) -> Result<LoadedElf, ElfError> {
     if data.len() < ELF_HEADER_SIZE {
         return Err(ElfError::TooSmall);
     }
@@ -270,16 +276,10 @@ pub fn run_elf(
         mapped_pages.push(virt);
     }
 
-    unsafe {
-        user_vmm.switch_to();
-    }
-    syscall::begin_user_mmap(pmm);
-    let exit_code = unsafe { syscall::run_user(e_entry, ELF_STACK_TOP) };
-    syscall::end_user_mmap(&mut user_vmm);
-    unsafe {
-        kernel_vmm.switch_to();
-    }
-
-    cleanup_user_space(user_vmm, &mapped_pages, pmm);
-    Ok(exit_code)
+    Ok(LoadedElf {
+        user_vmm,
+        mapped_pages,
+        entry: e_entry,
+        stack_top: ELF_STACK_TOP,
+    })
 }

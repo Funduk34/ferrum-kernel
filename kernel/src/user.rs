@@ -6,6 +6,7 @@ use crate::arch::x86_64::syscall;
 use crate::memory::pmm::BitmapFrameAllocator;
 use crate::memory::vmm::OffsetPageTable;
 use crate::memory::{FrameAllocator, PAGE_SIZE, PageFlags, PageMapper, VirtAddr};
+use crate::process;
 
 const USER_CODE_BASE: u64 = 0x0000_0000_0040_0000;
 const USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
@@ -64,9 +65,9 @@ fn run_raw_user_program(
     unsafe {
         user_vmm.switch_to();
     }
-    syscall::begin_user_mmap(pmm);
+    process::begin_standalone_user(pmm);
     let exit_code = unsafe { syscall::run_user(USER_CODE_BASE, USER_STACK_BASE + PAGE_SIZE) };
-    syscall::end_user_mmap(&mut user_vmm);
+    process::end_standalone_user(&mut user_vmm);
     unsafe {
         kernel_vmm.switch_to();
     }

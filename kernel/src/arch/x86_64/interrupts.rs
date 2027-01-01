@@ -3,6 +3,7 @@ use core::fmt::Write;
 
 use crate::arch::x86_64::{cpu, halt_loop, pic, pit, syscall};
 use crate::drivers::serial::{COM1_PORT, Uart16550};
+use crate::process;
 
 const EXCEPTION_COUNT: usize = 32;
 const IRQ_COUNT: usize = 16;
@@ -94,19 +95,31 @@ fn exception_name(vector: u64) -> &'static str {
 extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
     cpu::clear_ac();
 
+    let from_user = (frame.cs & 3) == 3;
+
     if frame.vector >= IRQ_BASE_VECTOR && frame.vector < IRQ_BASE_VECTOR + IRQ_COUNT as u64 {
         let irq = (frame.vector - IRQ_BASE_VECTOR) as u8;
         match irq {
-            0 => pit::tick(),
+            0 => {
+                pit::tick();
+                pic::send_eoi(0);
+                if from_user {
+                    process::on_timer_tick_from_user();
+                    process::check_killed_from_user();
+                }
+                return;
+            }
             1 => crate::drivers::keyboard::handle_irq(),
             12 => crate::drivers::mouse::handle_irq(),
             _ => {}
         }
         pic::send_eoi(irq);
+        if from_user {
+            process::check_killed_from_user();
+        }
         return;
     }
 
-    let from_user = (frame.cs & 3) == 3;
     let label = if from_user { "user fault" } else { "exception" };
 
     let mut serial = Uart16550::new(COM1_PORT);
@@ -201,6 +214,10 @@ global_asm!(
     "FERRUM_ISR_NOERR 46",
     "FERRUM_ISR_NOERR 47",
     "ferrum_isr_common:",
+    "    test qword ptr [rsp + 24], 3",
+    "    jz 1f",
+    "    swapgs",
+    "1:",
     "    push rax",
     "    push rbx",
     "    push rcx",
@@ -234,6 +251,10 @@ global_asm!(
     "    pop rcx",
     "    pop rbx",
     "    pop rax",
+    "    test qword ptr [rsp + 24], 3",
+    "    jz 2f",
+    "    swapgs",
+    "2:",
     "    add rsp, 16",
     "    iretq",
     ".section .rodata",
